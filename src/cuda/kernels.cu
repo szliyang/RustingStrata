@@ -1,5 +1,6 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
+// Change history: 20261206-0135 Pascal sm_61 (Tesla P40): attn_prefill_t multiplies P * V in FP32 (f16x2 arithmetic runs at 1/64 of the FP32 rate there): key pairs outside, 8 V dims per 128-bit read widened on the fly, accumulators o8[dd][16] (row g at j, g + 8 at 8 + j; dims dd * 32 + 8 * t4 + j).
 // Change history: 20261205-1835 Pascal sm_61 (Tesla P40): the GEMV kernels copy a pre-quantized x into shared memory (stage_xq; its global reads were half the decode speed), moe_gemv vector k / xg of its vectors (stage_xq_moe: all rows, then all scales); gemv_row_q takes the Pascal reads for Q4_K, Q5_K and Q6_K (QS<T>::get_fast in gemv_row_q_pf: each byte is requested once).
 // Change history: 20261205-1120 Pascal sm_61 (Tesla P40): strata_nanosleep for the mailbox waits; STRATA_PASCAL 16-key unpadded head_dim 256 prefill tile.
 
@@ -6268,6 +6269,11 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     int last = pos0 + min(q0 + FA_BQ, T) - 1;  // last key any query of the tile sees
     int qp[2] = {pos0 + q0 + warp * 16 + g, pos0 + q0 + warp * 16 + g + 8};
     float o[HD / 8][4] = {}, m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+#if STRATA_PASCAL
+    // The same HD / 2 accumulators in the layout P * V fills them in below: row g at j, row g + 8 at 8 + j, the 8 dims
+    // dd * 32 + 8 * t4 + j. The rescale, the store and the 128-dim groups of the rotated V cache follow that layout.
+    float (&o8)[HD / 32][16] = reinterpret_cast<float (&)[HD / 32][16]>(o);
+#endif
 #if V_MODE >= 4
     float invr[2] = {1.f, 1.f};
 #endif
@@ -6517,8 +6523,15 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         }
         for (int nt = 0; nt < FA_BKL / 8; nt++)
             for (int e = 0; e < 4; e++) { float p = expf(s[nt][e] - ms[e >> 1]); s[nt][e] = p; l[e >> 1] += p; }
+#if STRATA_PASCAL
+#pragma unroll
+        for (int dd = 0; dd < HD / 32; dd++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) { o8[dd][j] *= c[0]; o8[dd][8 + j] *= c[1]; }
+#else
 #pragma unroll
         for (int d = 0; d < HD / 8; d++) { o[d][0] *= c[0]; o[d][1] *= c[0]; o[d][2] *= c[1]; o[d][3] *= c[1]; }
+#endif
         }
 #endif
 #if K_MODE == 0 && V_MODE == 0
@@ -6603,6 +6616,38 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                 }
         }
 #elif MMA_FMA && !STRATA_HIP
+#if STRATA_PASCAL
+        // Pascal: every f16x2 arithmetic instruction issues one warp instruction per 128 cycles there, 1/64 of an FFMA, so
+        // the products accumulate in FP32; p is still rounded to f16, as mma.f32.f16.f16.f32 takes it. Key pairs are the
+        // outer loop: the 32 products of one pair are independent of each other and of the next pair, while with the dims
+        // outside every accumulator is a 32-long dependent chain (a replica of the loop on a P40, head_dim 128: 5076
+        // against 21,992 cycles a block-tile). V stays an f16 tile, read 8 dims (one uint4) at a time and widened on the
+        // fly: an f32 tile is only a tenth faster at head_dim 128 (4550) and has no room in the head_dim 256 tile.
+        if (!skip) {
+#pragma unroll
+            for (int nt = 0; nt < FA_BKL / 8; nt++) {
+                u32 e0 = h2pack(s[nt][0], s[nt][1]), e1 = h2pack(s[nt][2], s[nt][3]);
+#pragma unroll
+                for (int src = 0; src < 4; src++) {
+                    // keys nt * 8 + 2 * src (x) and + 1 (y) of row g (a) and row g + 8 (b), every lane's copy in f16
+                    float2 a = ink_h2f2(__shfl_sync(0xffffffff, e0, 4 * g + src)), b = ink_h2f2(__shfl_sync(0xffffffff, e1, 4 * g + src));
+                    const uint4* vp = (const uint4*)(vs + (nt * 8 + 2 * src) * PQ + 8 * t4);
+#pragma unroll
+                    for (int dd = 0; dd < HD / 32; dd++) {
+                        uint4 x = vp[dd * 4], y = vp[PQ / 8 + dd * 4];
+                        float2 x0 = ink_h2f2(x.x), x1 = ink_h2f2(x.y), x2 = ink_h2f2(x.z), x3 = ink_h2f2(x.w);
+                        float2 y0 = ink_h2f2(y.x), y1 = ink_h2f2(y.y), y2 = ink_h2f2(y.z), y3 = ink_h2f2(y.w);
+                        float xv[8] = {x0.x, x0.y, x1.x, x1.y, x2.x, x2.y, x3.x, x3.y}, yv[8] = {y0.x, y0.y, y1.x, y1.y, y2.x, y2.y, y3.x, y3.y};
+#pragma unroll
+                        for (int j = 0; j < 8; j++) {
+                            o8[dd][j] = fmaf(a.x, xv[j], o8[dd][j]); o8[dd][8 + j] = fmaf(b.x, xv[j], o8[dd][8 + j]);
+                            o8[dd][j] = fmaf(a.y, yv[j], o8[dd][j]); o8[dd][8 + j] = fmaf(b.y, yv[j], o8[dd][8 + j]);
+                        }
+                    }
+                }
+            }
+        }
+#else
         if (!skip) {
             u32 p0[FA_BKL], p1[FA_BKL];
 #pragma unroll
@@ -6638,6 +6683,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                 }
             }
         }
+#endif
 #else
         if (!skip)
 #pragma unroll
@@ -6714,12 +6760,22 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #if V_MODE >= 4
         invr[r] = inv;  // store after each 128-value group is rotated below
 #else
+#if STRATA_PASCAL
+#pragma unroll
+        for (int dd = 0; dd < HD / 32; dd++)
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                int col = dd * 32 + 8 * t4 + j;
+                orow[col] = o8[dd][8 * r + j] * inv * (gate ? sigmoid(gate[col]) : 1.0f);
+            }
+#else
 #pragma unroll
         for (int d = 0; d < HD / 8; d++)
             for (int e = 0; e < 2; e++) {
                 int col = d * 8 + 2 * t4 + e;
                 orow[col] = o[d][2 * r + e] * inv * (gate ? sigmoid(gate[col]) : 1.0f);
             }
+#endif
 #endif
     }
 #if V_MODE >= 4
@@ -6729,6 +6785,15 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     for (int gi = 0; gi < 8; gi++)
         for (int gg = 0; gg < HD / 128; gg++) {
 #pragma unroll
+#if STRATA_PASCAL
+            for (int r = 0; r < 2; r++)
+                if (g == gi)
+                    for (int dd = 4 * gg; dd < 4 * gg + 4; dd++)
+                        for (int j = 0; j < 8; j++) {
+                            int col = dd * 32 + 8 * t4 + j;
+                            tro[r][warp][col & 127] = o8[dd][8 * r + j] * invr[r];
+                        }
+#else
             for (int r = 0; r < 2; r++)
                 if (g == gi)
                     for (int d = 16 * gg; d < 16 * gg + 16; d++)
@@ -6736,6 +6801,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                             int col = d * 8 + 2 * t4 + e;
                             tro[r][warp][col & 127] = o[d][2 * r + e] * invr[r];
                         }
+#endif
             __syncthreads();
 #pragma unroll
             for (int r = 0; r < 2; r++) {

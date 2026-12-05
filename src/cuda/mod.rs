@@ -1,5 +1,6 @@
 //! CUDA context, NVRTC compile with a cubin disk cache, and launch wrappers for `kernels.cu`.
 //! One stream (plus a side stream for `batch`), event tracking off: buffers are passed to kernels as raw device pointers.
+// Change history: 20261206-0135 Pascal sm_61 (Tesla P40): the __dp4a line names the FP32 prefill attention (P * V of attn_prefill_t no longer uses f16x2 there).
 // Change history: 20261205-1652 Pascal sm_61 (Tesla P40): gemvq_pair, moe_gemv and moe_gemv_blocks request the shared memory of x for a pre-quantized x too (stage_xq in kernels.cu copies it there: its global reads were half the decode speed on the P40).
 // Change history: 20261205-1120 Pascal sm_61 (Tesla P40): min_arch_error from sm_61, turing_fma forced (MMA_FMA + __dp4a), Gpu.pascal (48 KB shared memory, attn_prefill_smem_pascal), no carveout before Volta.
 
@@ -734,7 +735,7 @@ impl Gpu {
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
-        if dp4a_gemm { crate::say!("cuda device {device}: {} native __dp4a prefill GEMM + f16x2 prefill attention enabled", if pascal { "Pascal" } else { "TU11x" }); }
+        if dp4a_gemm { crate::say!("cuda device {device}: {} native __dp4a prefill GEMM + {} prefill attention enabled", if pascal { "Pascal" } else { "TU11x" }, if pascal { "FP32" } else { "f16x2" }); }
         let turing = !int8_mma && (maj, min) >= (7, 5);
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
