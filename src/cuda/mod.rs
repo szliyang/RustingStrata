@@ -1,5 +1,6 @@
 //! CUDA context, NVRTC compile with a cubin disk cache, and launch wrappers for `kernels.cu`.
 //! One stream (plus a side stream for `batch`), event tracking off: buffers are passed to kernels as raw device pointers.
+// Change history: 20261205-1652 Pascal sm_61 (Tesla P40): gemvq_pair, moe_gemv and moe_gemv_blocks request the shared memory of x for a pre-quantized x too (stage_xq in kernels.cu copies it there: its global reads were half the decode speed on the P40).
 
 use crate::quant::{GgmlType, tables::*};
 use anyhow::{Context, bail};
@@ -1318,15 +1319,27 @@ impl Gpu {
         let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
         let per = c.shared_mem_bytes;
-        c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
+        // Pascal copies a pre-quantized x into shared memory too (stage_xq in kernels.cu), so it asks for the same bytes.
+        let staged = xq == 0 || self.pascal;
+        c.shared_mem_bytes = if staged { per * nt as u32 } else { 0 };
         c.grid_dim.2 = z;
         // Turing has 64 KB of opt-in shared memory, less than gemvn's nt cached x rows need for wide matrices
         // (4 x 17408 columns is 77 KB). Run one token at a time there instead of failing the launch.
-        if xq == 0 && c.shared_mem_bytes > self.max_smem {
+        if staged && c.shared_mem_bytes > self.max_smem {
             c.shared_mem_bytes = per;
-            for t in 0..nt {
-                let (xt, yt) = (x + 4 * t as u64 * x_stride as u64, y + 4 * t as u64 * y_stride as u64);
-                launch!(self, &k1, c, w.ptr, xt, yt, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
+            if xq == 0 {
+                for t in 0..nt {
+                    let (xt, yt) = (x + 4 * t as u64 * x_stride as u64, y + 4 * t as u64 * y_stride as u64);
+                    launch!(self, &k1, c, w.ptr, xt, yt, w.rows as i32, ncols, rpw, 0u64, pair.0, pair.1, pair.2, w.scale, pair.3);
+                }
+            } else {
+                let kn = k1.replacen("gemv", "gemvn", 1);
+                for t in 0..nt {
+                    let (xt, yt) = (x + 4 * t as u64 * x_stride as u64, y + 4 * t as u64 * y_stride as u64);
+                    let xqt = xq + (t * w.cols) as u64;
+                    let xdot = xdo - (t * w.cols) as i64 + (t * w.cols / 8) as i64;
+                    launch!(self, &kn, c, w.ptr, xt, x_stride as i32, yt, y_stride as i32, w.rows as i32, ncols, rpw, 1i32, xqt, pair.0, pair.1, pair.2, w.scale, pair.3, xdot);
+                }
             }
             return Ok(());
         }
@@ -2087,7 +2100,7 @@ impl Backend for Gpu {
         }
         let (w2, y2) = pair.unwrap_or((0, 0));
         c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
-        if xq != 0 { c.shared_mem_bytes = 0; }
+        if xq != 0 && !self.pascal { c.shared_mem_bytes = 0; }
         launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
         Ok(())
     }
@@ -2100,7 +2113,7 @@ impl Backend for Gpu {
         c.grid_dim.0 = rows.div_ceil(wpb * rpw) as u32;
         let (w2, y2) = pair.unwrap_or((0, 0));
         c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
-        if xq != 0 { c.shared_mem_bytes = 0; }
+        if xq != 0 && !self.pascal { c.shared_mem_bytes = 0; }
         launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw as i32, w2, y2, xq);
         Ok(())
     }
