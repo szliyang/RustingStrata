@@ -1,6 +1,7 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
 // Change history: 20261205-1120 Pascal sm_61 (Tesla P40): strata_nanosleep for the mailbox waits; STRATA_PASCAL 16-key unpadded head_dim 256 prefill tile.
+// Change history: 20261214-0006 compile out QSA su[32] on STRATA_PASCAL so 48 KiB attn_prefill_256 tile fits.
 
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -7858,7 +7859,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     // words (4096 keys) at a time in shared memory. The tiles that remain run in the same order with the same
     // arithmetic, so the output is the sweep's to the bit. Every row the warps read is ORed, padding rows included.
     constexpr unsigned VM = (1u << (FA_BKL / 4)) - 1;
-#if !STRATA_HIP
+#if !STRATA_HIP && !STRATA_PASCAL
     __shared__ unsigned su[32];
     int sw0 = -32;  // no window yet: every word index is outside [sw0, sw0 + 32)
     const bool tl = ts && qm;
@@ -7891,7 +7892,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     if (k0 <= last) { ld(k0, ks, kc); ld(k0, vs, vc); }  // no copy left in flight when no row sees any tile
 #endif
     while (k0 <= last) {
-#if !STRATA_HIP
+#if !STRATA_HIP && !STRATA_PASCAL
         const int kn = tl ? next_on(k0 + FA_BKL) : k0 + FA_BKL;  // the tile after this one
 #else
         const int kn = k0 + FA_BKL;

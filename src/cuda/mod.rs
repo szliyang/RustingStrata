@@ -1,6 +1,7 @@
 //! CUDA context, NVRTC compile with a cubin disk cache, and launch wrappers for `kernels.cu`.
 //! One stream (plus a side stream for `batch`), event tracking off: buffers are passed to kernels as raw device pointers.
 // Change history: 20261205-1120 Pascal sm_61 (Tesla P40): min_arch_error from sm_61, turing_fma forced (MMA_FMA + __dp4a), Gpu.pascal (48 KB shared memory, attn_prefill_smem_pascal), no carveout before Volta.
+// Change history: 20261214-0006 remove duplicate smem override in attn_prefill_m.
 
 use crate::quant::{GgmlType, tables::*};
 use anyhow::{Context, bail};
@@ -2407,7 +2408,6 @@ impl Backend for Gpu {
         // Turing and Pascal keep 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
         let bk = if (self.turing || self.pascal) && hd == 256 { 16 } else { FA_BK };
         let smem = if self.pascal && hd == 256 { attn_prefill_smem_pascal() } else { attn_prefill_smem_bk(hd, bk) } as u32;
-        let smem = attn_prefill_smem_bk(hd, bk) as u32;
         // With a QSA mask, the block loads and walks only the key tiles some row of it can see (bit-exact: the warps
         // skip the others anyway). STRATA_QSA_TILE_SKIP=0 walks every tile, as before: the A/B instrument, read at each
         // launch so one process (and the kernel test) can compare both.
