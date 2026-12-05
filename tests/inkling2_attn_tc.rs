@@ -1,5 +1,6 @@
 //! The tensor-core prompt attention (`STRATA_DS_ATTN_TC=1`, `ink_attn_prefill_128_tc`) against the per-token decode
 //! attention, which is the reference of `inkling2_prefill.rs`. Separate test binary so the env is isolated.
+//! Change history: 20261205-1608 the "the tensor-core kernel was used" half skips before sm_80, where ink_attn_prefill_128_tc never runs.
 mod common;
 use common::{down, up};
 
