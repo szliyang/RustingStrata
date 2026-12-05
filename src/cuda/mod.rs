@@ -1,5 +1,6 @@
 //! CUDA context, NVRTC compile with a cubin disk cache, and launch wrappers for `kernels.cu`.
 //! One stream (plus a side stream for `batch`), event tracking off: buffers are passed to kernels as raw device pointers.
+// Change history: 20261206-0244 Pascal sm_61 (Tesla P40): attn_prefill_smem_pascal takes the V mode; with the rotated V cache the head_dim 256 tile is 8 keys (the kernel's 4 KB static tro tile did not fit beside 16).
 // Change history: 20261206-0135 Pascal sm_61 (Tesla P40): the __dp4a line names the FP32 prefill attention (P * V of attn_prefill_t no longer uses f16x2 there).
 // Change history: 20261205-1652 Pascal sm_61 (Tesla P40): gemvq_pair, moe_gemv and moe_gemv_blocks request the shared memory of x for a pre-quantized x too (stage_xq in kernels.cu copies it there: its global reads were half the decode speed on the P40).
 // Change history: 20261205-1120 Pascal sm_61 (Tesla P40): min_arch_error from sm_61, turing_fma forced (MMA_FMA + __dp4a), Gpu.pascal (48 KB shared memory, attn_prefill_smem_pascal), no carveout before Volta.
@@ -472,8 +473,10 @@ pub(crate) fn attn_prefill_gather_smem(g: usize, hd: usize) -> usize {
 /// 32 keys, head_dim 128) plus the f32 score staging and the 64 x 32 relative-bias rows.
 pub(crate) const INK_WM_SMEM: usize = attn_prefill_smem_bk(128, FA_BK) + 4 * FA_BQ * (FA_BK + ATTN_SMEM_PAD) + 4 * 64 * 32;
 /// `attn_prefill_smem` for Pascal at head_dim 256: 16 keys like Turing, every row unpadded (`PQ` in
-/// `attn_prefill_t`) and no Volta P staging tile: exactly the 48 KiB a block has there.
-fn attn_prefill_smem_pascal() -> usize { 2 * (FA_BQ + 2 * 16) * 256 }
+/// `attn_prefill_t`) and no Volta P staging tile: exactly the 48 KiB a block has there. The rotated V cache
+/// (`v_mode >= 4`, `--kv turbo*`) gives the kernel a 4 KiB static tile (`tro`) on top, so its tile keeps 8 keys
+/// (`FA_BK_FOR` in kernels.cu).
+fn attn_prefill_smem_pascal(v_mode: u32) -> usize { 2 * (FA_BQ + 2 * if v_mode >= 4 { 8 } else { 16 }) * 256 }
 
 /// The user-facing error for a device `cc` with an NVRTC that cannot target it, `None` when the pair is fine.
 /// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 device must be compiled by NVRTC 12.x; saying it here keeps NVRTC's own
@@ -860,7 +863,7 @@ impl Gpu {
             // Turing and Pascal run the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
             let need = match need {
                 Some((fam, _)) if n == "attn_prefill_256" && turing => Some((fam, attn_prefill_smem_bk(256, 16))),
-                Some((fam, _)) if n == "attn_prefill_256" && pascal => Some((fam, attn_prefill_smem_pascal())),
+                Some((fam, _)) if n == "attn_prefill_256" && pascal => Some((fam, attn_prefill_smem_pascal(kv_v_mode))),
                 x => x };
             let set = need.and_then(|(_, need)| dyn_shmem_optin(need, stat, optin));
             if let Some(v) = set {
@@ -2419,9 +2422,9 @@ impl Backend for Gpu {
 
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
-        // Turing and Pascal keep 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
+        // Turing and Pascal keep 16 keys a tile for head_dim 256, Pascal 8 with the rotated V cache (FA_BK_FOR in kernels.cu).
         let bk = if (self.turing || self.pascal) && hd == 256 { 16 } else { FA_BK };
-        let smem = if self.pascal && hd == 256 { attn_prefill_smem_pascal() } else { attn_prefill_smem_bk(hd, bk) } as u32;
+        let smem = if self.pascal && hd == 256 { attn_prefill_smem_pascal(self.kv_v_mode) } else { attn_prefill_smem_bk(hd, bk) } as u32;
         // With a QSA mask, the block loads and walks only the key tiles some row of it can see (bit-exact: the warps
         // skip the others anyway). STRATA_QSA_TILE_SKIP=0 walks every tile, as before: the A/B instrument, read at each
         // launch so one process (and the kernel test) can compare both.
@@ -2963,7 +2966,10 @@ mod tests {
         for keep_tc in [false, true] {
             assert!(super::turing_fma("Tesla P40", (6, 1), false, keep_tc), "STRATA_GEMM_TC={keep_tc}");
         }
-        assert_eq!(super::attn_prefill_smem_pascal(), 48 << 10);
+        assert_eq!(super::attn_prefill_smem_pascal(0), 48 << 10);
+        // With the rotated V cache the kernel brings the 4 KiB `tro` tile: 8 keys a tile then, 4 KiB to spare.
+        assert_eq!(super::attn_prefill_smem_pascal(4), 2 * (super::FA_BQ + 2 * 8) * 256);
+        assert!(super::attn_prefill_smem_pascal(4) + 4096 <= 48 << 10);
         assert!(super::attn_prefill_smem(128) < 48 << 10 && super::attn_prefill_smem(64) < 48 << 10);
     }
 
