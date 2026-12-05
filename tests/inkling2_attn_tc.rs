@@ -1,5 +1,6 @@
 //! The tensor-core prompt attention (`STRATA_DS_ATTN_TC=1`, `ink_attn_prefill_128_tc`) against the per-token decode
 //! attention, which is the reference of `inkling2_prefill.rs`. Separate test binary so the env is isolated.
+//! Change history: 20261205-1608 the "the tensor-core kernel was used" half skips before sm_80, where ink_attn_prefill_128_tc never runs.
 mod common;
 use common::{down, up};
 
@@ -117,5 +118,10 @@ fn tc_matches_kp16_with_rings() {
 #[test]
 fn ink_attn_prefill_tensor_core_kernel() {
     tc_matches_the_decode_attention();
+    // The tensor-core kernel needs sm_80 (`int8_mma` at its launcher): on an older card both runs below take kp16, so
+    // "the tensor-core kernel was used" cannot hold.
+    if let Ok(g) = rusting_strata::cuda::Gpu::new(0) {
+        if g.ctx.compute_capability().map_or(false, |cc| cc < (8, 0)) { eprintln!("SKIP: ink_attn_prefill_128_tc needs sm_80"); return; }
+    }
     tc_matches_kp16_with_rings();
 }
