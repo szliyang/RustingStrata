@@ -27,6 +27,7 @@ AMD setup is in [AMD.md](AMD.md). The experimental HIP backend, brought up on an
 | NVIDIA L40S 48 GB | Ada, sm_89 | Vulkan | Full test suite passes | yugt | |
 | NVIDIA H100 NVL 94 GB, H100 80 GB | Hopper, sm_90 | CUDA | Full test suite passes | yugt | |
 | NVIDIA H100 NVL 94 GB, H100 80 GB | Hopper, sm_90 | Vulkan | Full test suite passes | yugt | |
+| NVIDIA Tesla P40 24 GB | Pascal, sm_61 (GP102) | CUDA | Runs, parity measured | szliyang | `MMA_FMA` on CUDA cores (Pascal has no `mma`) with the `__dp4a` prefill GEMM. Driver 550.120, NVRTC 12.4 (CUDA 13 dropped Pascal). See the P40 section below. |
 
 The tested Ampere, Ada and Hopper cards have cooperative matrices (f16 and int8) on Vulkan.
 
@@ -77,6 +78,45 @@ The tested Ampere, Ada and Hopper cards have cooperative matrices (f16 and int8)
 
 Decode: 17.9 / 17.4 / 16.3 tok/s.
 
+### Tesla P40 24 GB
+
+CUDA, driver 550.120, NVRTC 12.4 (CUDA 13 dropped Pascal), Xeon E5-2690 v2, CUDA graphs on, measured on v1.5.1 with the
+Pascal changes of this fork. 3-pass means; prefill at pp 512 / 4096 / 16384, decode after each.
+
+| Model | Prefill (tok/s) | Decode (tok/s) |
+| --- | --- | --- |
+| `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf` (all 10,240 experts resident) | 1042.0 / 1329.0 / 915.0 | 66.0 / 62.6 / 58.4 |
+| `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` | 1370.5 / 1068.2 / 531.8 | 68.3 / 56.5 / 39.9 |
+| `Qwen3.5-4B-Q4_K_M.gguf` (head_dim 256) | 1366.2 / 1290.8 / 961.1 | 64.4 / 61.9 / 57.0 |
+
+- Perplexity on the README excerpt (2 chunks of 512 tokens): Qwen3-4B 9.7581 against 9.6786 on the CPU reference
+  (9.7319 with the one-head decode kernel that ran below 2048 positions before) and 9.7285 on the RTX 2060 SUPER's
+  tensor cores; Qwen3.5-4B 8.5125 against 8.4752 on the CPU reference and 8.5106 on the RTX 2060 SUPER. 32 greedy tokens
+  of both dense models match the CPU token for token.
+- 48 KB of shared memory a block: the head_dim 256 prefill tile runs at 16 keys without row padding (8 with the rotated V
+  cache of `--kv turbo*`, which adds a 4 KB tile), and the head_dim 256 decode loads K/V through registers. First kernel
+  compile 3m36s on this CPU.
+- What the Pascal changes do (`STRATA_PASCAL`, this card only):
+  - Decode GEMV. The kernels read the pre-quantized int8 x from global memory, and the Q4_K, Q5_K and Q6_K reads of a lane
+    asked for a cache line that was still filling several times. They now copy x to shared memory first (`stage_xq`) and
+    request each weight byte once (`QS<T>::get_fast`), bit-identical to the other kernels: 2.3x on Q4_K (19456 x 2560:
+    301 to 131 us), 2.0x on Q5_K, 2.2x on Q6_K. Decode was 34 to 38 tok/s, about 0.7 ms a layer whatever the model (the
+    GEMV kernels reached ~108 GB/s of the card's 317 GB/s), and is now 58 to 66 tok/s.
+  - Prefill attention. P * V ran on f16x2 instructions, which issue one warp instruction per 128 cycles on this card, 1/64
+    of an FFMA. It now rounds the softmax weights to f16, as the tensor cores do, and accumulates in FP32 (`o8` in
+    `attn_prefill_t`): pp 4096 prefill went from 237 to 815 tok/s on Qwen3-4B and from 669 to 1204 tok/s on Qwen3.5-4B.
+    The P * V loop then went from 53 KB of straight-line code (more than the instruction cache holds) to one loop body a
+    tile, the same bits: pp 16384 prefill went from 333 to 526 tok/s on Qwen3-4B, from 776.5 to 960.5 on Qwen3.5-4B and
+    from 710 to 915 on Qwen3.6-35B-A3B.
+  - `rms_norm` takes 128 (256) threads for rows of at most 128 (256) values instead of 512, the same bits: 23 to 9 ms in
+    a pp 512 prefill of Qwen3-4B and 189 to 67 ms at pp 4096.
+  - Below 2048 positions, the decode attention of head_dim 128 with 4 query heads a KV head (Qwen3-4B, Llama 3 8B) runs
+    the GQA4 kernel with 64 positions a working split instead of the one-head kernel with 16 splits: 41.9 against 23.4 us
+    a layer at 512 positions, decode at pp 512 65.5 -> 68.3 tok/s. The two kernels round in another order: 256 greedy
+    tokens after prompts of 1703 and 648 tokens match CPU references for 525 of 525 and 239 of 305 characters (54 and
+    34 before), and the perplexity above moved from 9.7319 to 9.7581, within the spread the split count alone gives chunk
+    by chunk.
+
 ## Compiles, not run
 
 | GPU class | Arch | Backend | What is checked |
@@ -92,7 +132,8 @@ Intel Arc (Alchemist, DG2) has no `shaderFloat64`; the FP64-free kernel variants
 
 | GPU | Why |
 | --- | --- |
-| NVIDIA Pascal and older (CUDA) | No tensor cores. Use `--backend vulkan`; not tested. |
+| NVIDIA Maxwell and older (CUDA) | The int8 prefill GEMM needs `__dp4a` (sm_61+). Pascal (sm_61) runs the CUDA-core path; see the Tested table. |
+| NVIDIA Pascal (Vulkan) | The driver reports no `shaderFloat16` (NVIDIA opens it from Volta on); the kernels read f16. |
 | GPUs without Vulkan 1.3 and subgroup size 32 or 64 | The Vulkan backend needs both. |
 
 ## Architecture tiers (CUDA)
@@ -103,6 +144,7 @@ Intel Arc (Alchemist, DG2) has no `shaderFloat64`; the FP64-free kernel variants
 | sm_75 with tensor cores | `mma.m16n8k8` (two steps per k16) | no | register copy | 64 KB |
 | sm_75 without tensor cores (TU116/TU117) | `MMA_FMA`, with `fma.rn.f16x2` prefill attention | `__dp4a` (IQ2_XS and IQ2_S included) | register copy | 64 KB |
 | sm_70 | `mma.m8n8k4` (`GEMM_TC`), or CUDA-core FMA with `STRATA_GEMM_FMA=1` | no | register copy | 96 KB opt-in |
+| sm_61 | `MMA_FMA` always (no tensor cores, no `mma`) | `__dp4a` | register copy | 48 KB; the head_dim 256 prefill tile runs at 16 keys without row padding |
 
 TU116/TU117 cards are the GTX 16 series, MX450/MX550, T400-T2000 and CMP 30HX.
 
