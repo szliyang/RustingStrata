@@ -27,6 +27,7 @@ row.
 | NVIDIA L40S 48 GB | Ada, sm_89 | Vulkan | Full test suite passes | yugt | Cooperative matrices (f16 and int8). pp 4096 prefill 8571 tok/s, decode 185 tok/s. Calibrated in a later job: decode 317 tok/s with MTP 2, 197 with `--mtp 0`. |
 | NVIDIA H100 NVL 94 GB, H100 80 GB | Hopper, sm_90 | CUDA | Full test suite passes | yugt | pp 4096 prefill 9131 tok/s, decode 246 tok/s (H100 NVL). Calibrated in a later job on an H100 80 GB: decode 498 tok/s with MTP 2, 265 with `--mtp 0`. |
 | NVIDIA H100 NVL 94 GB, H100 80 GB | Hopper, sm_90 | Vulkan | Full test suite passes | yugt | Cooperative matrices (f16 and int8). pp 4096 prefill 6428 tok/s, decode 192 tok/s (H100 NVL). Calibrated in a later job on an H100 80 GB: decode 363 tok/s with MTP 2, 216 with `--mtp 0`. |
+| NVIDIA Tesla P40 24 GB | Pascal, sm_61 (GP102) | CUDA | Runs, parity measured | szliyang | `MMA_FMA` (CUDA-core FMA; Pascal has no `mma`) with the native `__dp4a` prefill GEMM; 48 KB of shared memory a block, so the head_dim 256 prefill tile runs at 16 keys without row padding and the head_dim 256 decode loads K/V through registers. Driver 550.120, NVRTC 12.4 (CUDA 13 dropped Pascal). Xeon E5-2690 v2, CUDA graphs on, on v1.5.1. `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf` (all 10,240 experts resident): pp 512 / 4096 / 16384 prefill 894 / 610 / 211 tok/s, decode 37.2 / 36.1 / 34.5 tok/s. `Qwen3-4B-Instruct-2507-Q4_K_M.gguf`: pp 512 / 4096 prefill 799 / 237 tok/s, decode 37.4 / 34.3 tok/s; perplexity 9.7125 against 9.6786 on the CPU reference. `Qwen3.5-4B-Q4_K_M.gguf` (head_dim 256): pp 512 / 4096 / 16384 prefill 1182 / 668 / 253 tok/s, decode 37.1 / 36.2 / 34.4 tok/s; perplexity 8.4868 against 8.4752 on the CPU reference. 32 greedy tokens of both dense models match the CPU token for token. Decode is about 0.7 ms a layer whatever the model: the GEMV kernels reach ~108 GB/s of the card's 317 GB/s on Pascal (instruction-issue bound), about 1/3 of an RTX 3060. First kernel compile 3m36s on this CPU. |
 
 ## Compiles, not run
 
@@ -40,7 +41,8 @@ row.
 | GPU | Why |
 | --- | --- |
 | Intel Arc | Vulkan driver has no `shaderFloat64`. |
-| NVIDIA Pascal and older (CUDA) | No tensor cores. Use `--backend vulkan`; not tested. |
+| NVIDIA Maxwell and older (CUDA) | The int8 prefill GEMM needs `__dp4a` (sm_61+). Pascal (sm_61) runs the CUDA-core path; see the Tested table. |
+| NVIDIA Pascal (Vulkan) | The driver reports no `shaderFloat16` (NVIDIA opens it from Volta on); the kernels read f16. |
 | GPUs without Vulkan 1.3 and subgroup size 32 or 64 | The Vulkan backend needs both. |
 
 ## Architecture tiers (CUDA)
@@ -50,6 +52,7 @@ row.
 | sm_80 and newer | `mma.m16n8k16` | yes | `cp.async` | 100 KB or more |
 | sm_75 | `mma.m16n8k8` (two steps per k16); cards without tensor cores (TU116/TU117: the GTX 16 series, MX450/MX550, T400-T2000, CMP 30HX) take `MMA_FMA` with native `__dp4a` int8 prefill GEMM (IQ2_XS and IQ2_S included) and `fma.rn.f16x2` prefill attention. `STRATA_GEMM_FMA=1` selects that path on any sm_75 card, `STRATA_NO_DP4A=1` keeps f16 GEMMs, `STRATA_GEMM_TC=1` keeps `m16n8k8` | `__dp4a` on TU11x (`MMA_FMA`), no on tensor-core sm_75 | register copy | 64 KB |
 | sm_70 | `mma.m8n8k4` (`GEMM_TC`), or CUDA-core FMA with `STRATA_GEMM_FMA=1` | no | register copy | 96 KB opt-in |
+| sm_61 | `MMA_FMA` always (no tensor cores, no `mma`) | `__dp4a` | register copy | 48 KB; the head_dim 256 prefill tile runs at 16 keys without row padding |
 
 ## Add your GPU
 
