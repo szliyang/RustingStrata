@@ -1,5 +1,6 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
+// Change history: 20261205-1835 Pascal sm_61 (Tesla P40): the GEMV kernels copy a pre-quantized x into shared memory (stage_xq; its global reads were half the decode speed), moe_gemv vector k / xg of its vectors (stage_xq_moe: all rows, then all scales); gemv_row_q takes the Pascal reads for Q4_K, Q5_K and Q6_K (QS<T>::get_fast in gemv_row_q_pf: each byte is requested once).
 // Change history: 20261205-1120 Pascal sm_61 (Tesla P40): strata_nanosleep for the mailbox waits; STRATA_PASCAL 16-key unpadded head_dim 256 prefill tile.
 
 typedef unsigned char u8;
@@ -857,6 +858,25 @@ __device__ __forceinline__ void quant_x(const float* __restrict__ x, int n, sign
     }
     __syncthreads();
 }
+// Pascal: a GEMV kernel that got its x quantized (`xq`: gemv, moe_gemv and gemvn) copies it into shared memory and
+// reads it there, as the kernels that quantize x themselves do. On the P40 the lanes' two scattered global reads of
+// x a super-block cost about half the decode speed (the kernels of the cubin, 19456 x 2560 and 2560 x 9728 for Q6_K:
+// gemv_q4_k 303 us against 145, gemv_q2_k 293 against 140, gemv_q5_k 283 against 160, gemv_q8_0 311 against 196,
+// gemv_q6_k 194 against 115). `n` bytes, a multiple of 4 (the int2 reads of the kernels need the 8-byte alignment).
+__device__ __forceinline__ void stage_xq(const signed char* __restrict__ xq, int n, signed char* sx) {
+    for (int i = threadIdx.x; i < n >> 2; i += blockDim.x) ((u32*)sx)[i] = ((const u32*)xq)[i];
+    __syncthreads();
+}
+// moe_gemv: the quantized x of its k experts is that of gridDim.y / xg vectors, all int8 rows then all scales
+// (`quant_xq`'s layout: the down projections of 8 experts have 8 vectors, their gate and up projections one). A block
+// stages vector k / xg: its row into the cols int8 bytes of shared memory, its scales into the cols / 8 bytes after.
+__device__ __forceinline__ void stage_xq_moe(const signed char* __restrict__ xq, int cols, int nv, int t, signed char* sx) {
+    const signed char* xi = xq + (size_t)t * cols;
+    const signed char* xs = xq + (size_t)nv * cols + (size_t)t * (cols >> 5) * 4;
+    for (int i = threadIdx.x; i < cols >> 2; i += blockDim.x) ((u32*)sx)[i] = ((const u32*)xi)[i];
+    for (int i = threadIdx.x; i < cols >> 5; i += blockDim.x) ((u32*)(sx + cols))[i] = ((const u32*)xs)[i];
+    __syncthreads();
+}
 
 // quant_xq: quant_x of nt rows (row t at x + t * xs, block t) into the gemvn shared-memory layout at out: all int8 rows, then
 // all scales. gemvn and moe_gemv read it in place of quantizing x per block.
@@ -931,7 +951,7 @@ template <> struct QS<22> : QI<22> {
     }
 };
 
-#if GEMV_LOADW
+#if GEMV_LOADW && !STRATA_PASCAL
 // M2-T5 candidate (`STRATA_GEMV_LOADW=1`): the Q4_K GEMV reads its 16-byte header/scale block as one vector load,
 // where `QI<12>::get` issues four 4-byte ones. A Q4_K row is 144 B (a multiple of 16), so the row pointer decides:
 // 16-aligned base -> one `ld.global.v4.b32`, otherwise the byte-for-byte original. The four words are the same, so
@@ -952,9 +972,112 @@ template <> struct QS<12> : QI<12> {
     }
 };
 #endif
+#if STRATA_PASCAL
+// Pascal reads of the GEMV super-blocks (gemv_row_q: gemv and moe_gemv; gemvn keeps QI). On the P40 a request for a
+// cache line whose fill is still pending holds the warp, and the upstream reads of a lane ask for the same line
+// several times: Q4_K and Q5_K load the same 16 header bytes in four 32-bit loads (the weight reads of a 19456 x
+// 2560 Q4_K matrix alone: 220 GB/s in that order, 290 GB/s without the three repeats), and the ld8a2 pairs of Q6_K
+// touch every sector two or three times. These read each byte once:
+//   Q4_K, Q5_K: lanes 0-3 load the four header words, four shuffles give every lane its copy, and a lane's eight qs
+//   (and qh) bytes are one 64-bit load; for a row base that is 8-byte aligned (144 B and 176 B * cols / 256).
+//   Q6_K: the 210 bytes are 26 8-byte doublewords from b & ~7. Lanes 0-24 read those in one 64-bit load, lanes
+//   24-31 the eight scale halfwords, and nine shuffles give a lane its four doublewords and its scale (wd assembles
+//   the word that starts at byte b & 7). The reads reach back to b & ~7, so the tensor must start 8-byte aligned.
+// The bytes are the upstream ones, so the sums stay bit-identical. One warp-uniform branch takes this loop for the
+// full super-blocks of a row (gemv_row_q); a partial last super-block keeps the upstream reads.
+__device__ __forceinline__ void wd(u32 x0, u32 x1, u32 n0, u32 n1, int ph, u32& w0, u32& w1) {
+    u32 r0 = x0, r1 = x1, r2 = n0;
+    if (ph & 4) { r0 = x1; r1 = n0; r2 = n1; }
+    int sh = 8 * (ph & 3);
+    w0 = __funnelshift_r(r0, r1, sh); w1 = __funnelshift_r(r1, r2, sh);
+}
+__device__ __forceinline__ void hdr4(const u8* b, int sub, u32& dm, u32& w0, u32& w1, u32& w2) {
+    u32 hw = sub < 4 ? ldu32(b + 4 * sub) : 0;
+    dm = __shfl_sync(0xffffffffu, hw, 0); w0 = __shfl_sync(0xffffffffu, hw, 1);
+    w1 = __shfl_sync(0xffffffffu, hw, 2); w2 = __shfl_sync(0xffffffffu, hw, 3);
+}
+template <> struct QS<12> : QI<12> {  // Q4_K
+    static constexpr bool SH = false;
+    __device__ static void load() {}
+    static constexpr bool FAST = true;
+    __device__ static bool aligned(const u8* row) { return ((size_t)row & 7) == 0; }
+    // The whole warp, for a full super-block.
+    __device__ static void get_fast(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
+        u32 dm, w0, w1, w2; hdr4(b, sub, dm, w0, w1, w2);
+        int e = sub * 8, j = e >> 6, h = (e >> 5) & 1, l = e & 31;
+        k4_dm_w(dm, w0, w1, w2, 2 * j + h, d, m);
+        uint2 qq = *(const uint2*)(b + 16 + 32 * j + l);
+        lo = (int)((qq.x >> (4 * h)) & 0x0F0F0F0Fu); hi = (int)((qq.y >> (4 * h)) & 0x0F0F0F0Fu);
+    }
+};
+template <> struct QS<13> : QI<13> {  // Q5_K
+    static constexpr bool SH = false;
+    __device__ static void load() {}
+    static constexpr bool FAST = true;
+    __device__ static bool aligned(const u8* row) { return ((size_t)row & 7) == 0; }
+    __device__ static void get_fast(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
+        u32 dm, w0, w1, w2; hdr4(b, sub, dm, w0, w1, w2);
+        int e = sub * 8, j = e >> 6, h = (e >> 5) & 1, l = e & 31, bit = 2 * j + h;
+        k4_dm_w(dm, w0, w1, w2, bit, d, m);
+        uint2 qq = *(const uint2*)(b + 48 + 32 * j + l), hh = *(const uint2*)(b + 16 + l);
+        lo = (int)(((qq.x >> (4 * h)) & 0x0F0F0F0Fu) | (((hh.x >> bit) & 0x01010101u) << 4));
+        hi = (int)(((qq.y >> (4 * h)) & 0x0F0F0F0Fu) | (((hh.y >> bit) & 0x01010101u) << 4));
+    }
+};
+template <> struct QS<14> : QI<14> {  // Q6_K
+    static constexpr bool SH = false;
+    __device__ static void load() {}
+    static constexpr bool FAST = true;
+    __device__ static bool aligned(const u8* row) { return ((size_t)row & 1) == 0; }
+    __device__ static void get_fast(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
+        int e = sub * 8, n = e >> 7, r = e & 127, qt = r >> 5, l = r & 31, si = 8 * n + (l >> 4) + 2 * qt;
+        const u8* a = (const u8*)((size_t)b & ~(size_t)7); int ph = (int)((size_t)b & 7);
+        int k = 8 * n + 4 * (qt & 1) + (l >> 3), j = 4 * n + (l >> 3);  // the lane's ql doublewords k, k + 1; qh 16 + j, 17 + j
+        uint2 d0 = *(const uint2*)(a + 8 * (sub < 25 ? sub : 24));
+        u32 sh = sub >= 24 && sub < 32 ? ld16(b + 192 + 2 * (sub - 24)) : 0;  // scale halfwords
+        u32 q0x = __shfl_sync(0xffffffffu, d0.x, k), q0y = __shfl_sync(0xffffffffu, d0.y, k),
+            h0x = __shfl_sync(0xffffffffu, d0.x, 16 + j), h0y = __shfl_sync(0xffffffffu, d0.y, 16 + j),
+            q1x = __shfl_sync(0xffffffffu, d0.x, k + 1), q1y = __shfl_sync(0xffffffffu, d0.y, k + 1),
+            h1x = __shfl_sync(0xffffffffu, d0.x, 17 + j), h1y = __shfl_sync(0xffffffffu, d0.y, 17 + j);
+        u32 L0, L1, H0, H1;
+        wd(q0x, q0y, q1x, q1y, ph, L0, L1); wd(h0x, h0y, h1x, h1y, ph, H0, H1);
+        u32 scw = __shfl_sync(0xffffffffu, sh, 24 + (si >> 1));
+        d = ldh(b + 208) * (float)(signed char)((scw >> (8 * (si & 1))) & 255);
+        int ns = 4 * (qt >> 1), hs = 2 * qt;
+        u32 a_ = ((L0 >> ns) & 0x0F0F0F0Fu) | (((H0 >> hs) & 0x03030303u) << 4);
+        u32 c_ = ((L1 >> ns) & 0x0F0F0F0Fu) | (((H1 >> hs) & 0x03030303u) << 4);
+        lo = (int)__vsub4(a_, 0x20202020u); hi = (int)__vsub4(c_, 0x20202020u);
+    }
+};
+#endif
+
+// Whether Q has the Pascal reads (`FAST`): QI types and the other QS do not.
+template <class Q, class = void> struct q_fast { static constexpr bool value = false; };
+template <class Q> struct q_fast<Q, decltype(void(Q::FAST))> { static constexpr bool value = Q::FAST; };
+
+// The loop of the Pascal reads: no branch in it, so the loads of the unrolled super-blocks are issued together.
+template <int T, int SBB, bool P, class Q>
+__device__ __forceinline__ void gemv_row_q_pf(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int row, int cols, float sc) {
+    int lane = threadIdx.x & 31;
+    float acc = 0.0f;
+    auto sb = [&](int s, int lo, int hi, float d, float m) {
+        int2 xq = *(const int2*)(qs + s * 256 + lane * 8);
+        float dx = xd[s * 8 + (lane >> 2)];
+        acc += d * dx * (float)__dp4a(lo, xq.x, __dp4a(hi, xq.y, 0));
+        if (QI<T>::MIN) acc -= m * dx * (float)__dp4a(0x01010101, xq.x, __dp4a(0x01010101, xq.y, 0));
+    };
+#pragma unroll 4
+    for (int s = 0; s < cols >> 8; s++) { int lo, hi; float d, m; Q::get_fast(w + (size_t)s * SBB, lane, lo, hi, d, m); sb(s, lo, hi, d, m); }
+    if (P && (cols & 255) > lane * 8) { int lo, hi; float d, m; QI<T>::get(w + (size_t)(cols >> 8) * SBB, lane, lo, hi, d, m); sb(cols >> 8, lo, hi, d, m); }
+    acc = warp_sum(acc);
+    if (lane == 0) y[row] = acc * sc;
+}
 
 template <int T, int SBB, bool P, class Q = QI<T>>
 __device__ __forceinline__ void gemv_row_q(const u8* __restrict__ w, const signed char* qs, const float* xd, float* y, int row, int cols, float sc = 1.0f) {
+    // Pascal's reads take their own loop for the full super-blocks of a row that passes aligned(): one warp-uniform branch here,
+    // none in the loop.
+    if constexpr (STRATA_PASCAL && q_fast<Q>::value) if (Q::aligned(w)) return gemv_row_q_pf<T, SBB, P, Q>(w, qs, xd, y, row, cols, sc);
     int lane = threadIdx.x & 31;
     float acc = 0.0f;
     auto sb = [&](int s) {
@@ -1082,10 +1205,11 @@ FTYPES(DEF_FGEMV)
                                            const signed char* xq, long long w2, long long y2, int rows2,        \
                                            float sc1, float sc2) {                                              \
         extern __shared__ __align__(16) signed char sx[];                                                       \
-        const signed char* xs = xq ? xq : sx;                                                                   \
+        const signed char* xs = (xq && !STRATA_PASCAL) ? xq : sx;                                              \
         const float* xd = (const float*)(xs + cols);                                                       \
         QS<T>::load();                                                                                          \
         if (!xq) quant_x<P>(x, cols, sx, (float*)(sx + cols));                                           \
+        else if (STRATA_PASCAL) stage_xq(xq, cols + cols / 8, sx);                                             \
         else if (QS<T>::SH) __syncthreads();                                                                    \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = rows2;           \
@@ -1101,11 +1225,14 @@ FTYPES(DEF_FGEMV)
         if (e < 0) return;                                                                                      \
         QS<T>::load();                                                                                          \
         const signed char* xs; const float* xd;                                                                 \
-        if (xq) {                                                                                               \
+        if (xq && !STRATA_PASCAL) {                                                                            \
             int t = k / xg;                                                                                     \
             xs = xq + (size_t)t * cols;                                                                    \
             xd = (const float*)(xq + (size_t)gridDim.y / xg * cols) + t * (cols >> 5);                         \
             if (QS<T>::SH) __syncthreads();                                                                     \
+        } else if (xq) {                                                                                       \
+            stage_xq_moe(xq, cols, gridDim.y / xg, k / xg, sx);                                               \
+            xs = sx; xd = (const float*)(sx + cols);                                                           \
         } else {                                                                                                \
             quant_x<P>(x + (size_t)(k / xg) * x_stride, cols, sx, (float*)(sx + cols));                  \
             xs = sx; xd = (const float*)(sx + cols);                                                       \
@@ -1128,12 +1255,13 @@ ITYPES(DEF_IGEMV)
                                             int rpw, int nt, const signed char* xq, long long w2, long long y2, \
                                             int rows2, float sc1, float sc2) {                                  \
         extern __shared__ __align__(16) signed char sx[];                                                       \
-        const signed char* xs = xq ? xq : sx;                                                                   \
+        const signed char* xs = (xq && !STRATA_PASCAL) ? xq : sx;                                              \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
         const float* xd = (const float*)(xs + nt * cols);                                                  \
         if (!xq) for (int t = 0; t < nt; t++)                                                                   \
             quant_x<P>(x + (size_t)t * xs_, cols, sx + t * cols, (float*)(sx + nt * cols) + t * (cols >> 5)); \
+        else if (STRATA_PASCAL) stage_xq(xq, nt * (cols + cols / 8), sx);                                    \
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
         for (int row = r0; row < r1; row += nw) {                                                               \
