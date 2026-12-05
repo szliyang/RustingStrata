@@ -1,5 +1,6 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
+// Change history: 20261206-0244 Pascal sm_61 (Tesla P40): with the rotated V cache (V_MODE >= 4) the head_dim 256 prefill tile keeps 8 keys (FA_BK_FOR): the kernel's 4 KB static tro tile left no room for 16 in 48 KB, and the launch failed.
 // Change history: 20261206-0135 Pascal sm_61 (Tesla P40): attn_prefill_t multiplies P * V in FP32 (f16x2 arithmetic runs at 1/64 of the FP32 rate there): key pairs outside, 8 V dims per 128-bit read widened on the fly, accumulators o8[dd][16] (row g at j, g + 8 at 8 + j; dims dd * 32 + 8 * t4 + j).
 // Change history: 20261205-1835 Pascal sm_61 (Tesla P40): the GEMV kernels copy a pre-quantized x into shared memory (stage_xq; its global reads were half the decode speed), moe_gemv vector k / xg of its vectors (stage_xq_moe: all rows, then all scales); gemv_row_q takes the Pascal reads for Q4_K, Q5_K and Q6_K (QS<T>::get_fast in gemv_row_q_pf: each byte is requested once).
 // Change history: 20261205-1120 Pascal sm_61 (Tesla P40): strata_nanosleep for the mailbox waits; STRATA_PASCAL 16-key unpadded head_dim 256 prefill tile.
@@ -6212,9 +6213,15 @@ extern "C" __global__ void moe_combine_seq(float* x, const float* ye, const floa
 // Turing's 64 KB shared memory cannot hold the HD = 256 tile at 32 keys either: 16 fit (the kernel keeps the same
 // 64 queries a block and four warps). The HIP build has the same 64 KB a workgroup, and its score staging tile comes
 // on top of the qs/ks/vs/ps sizes, so it takes the same 16-key tile.
-// keys. Pascal has 48 KB a block and takes the same 16-key tile.
+// keys. Pascal has 48 KB a block and takes the same 16-key tile. With the rotated V cache (V_MODE >= 4) the kernel
+// also has the 4 KB static `tro` tile, which leaves no room for 16 keys there, so that tile keeps 8
+// (`attn_prefill_smem_pascal` in mod.rs).
 #if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800) || STRATA_PASCAL || STRATA_HIP
+#if STRATA_PASCAL && V_MODE >= 4
+#define FA_BK_FOR(HD) ((HD) == 256 ? 8 : FA_BK_DEFAULT)
+#else
 #define FA_BK_FOR(HD) ((HD) == 256 ? 16 : FA_BK_DEFAULT)
+#endif
 #else
 #define FA_BK_FOR(HD) FA_BK_DEFAULT
 #endif
@@ -6232,7 +6239,8 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                                                const int* step, int T, int nh, int nkv, float scale, const unsigned* qm, int mw,
                                                const float* sink, int win) {
     // Pascal has 48 KB of shared memory a block: the padded HD = 256 tile is 53.8 KB even at 16 keys, so there
-    // every row loses its padding (exactly 48 KB, `attn_prefill_smem_pascal`) and the fragment loads take bank conflicts.
+    // every row loses its padding (exactly 48 KB with 16 keys, `attn_prefill_smem_pascal`; 8 with the rotated V
+    // cache) and the fragment loads take bank conflicts.
     constexpr int PQ = STRATA_PASCAL && HD == 256 ? HD : HD + 8;
     constexpr int FA_BKL = FA_BK_FOR(HD);
 #if V_MODE >= 4
