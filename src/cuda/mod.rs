@@ -1,5 +1,6 @@
 //! CUDA context, NVRTC compile with a cubin disk cache, and launch wrappers for `kernels.cu`.
 //! One stream (plus a side stream for `batch`), event tracking off: buffers are passed to kernels as raw device pointers.
+// Change history: 20261206-1254 Pascal sm_61 (Tesla P40): rms_norm takes 128 (256) threads for rows of at most 128 (256) values (the per-head Q/K norms of Qwen3): same bits, an SM holds 16 such rows in flight instead of 4. Qwen3-4B prefill at pp 512 / 4096: 1344.6 / 1056.5 -> 1389.8 / 1083.1 tok/s.
 // Change history: 20261206-0244 Pascal sm_61 (Tesla P40): attn_prefill_smem_pascal takes the V mode; with the rotated V cache the head_dim 256 tile is 8 keys (the kernel's 4 KB static tro tile did not fit beside 16).
 // Change history: 20261206-0135 Pascal sm_61 (Tesla P40): the __dp4a line names the FP32 prefill attention (P * V of attn_prefill_t no longer uses f16x2 there).
 // Change history: 20261205-1652 Pascal sm_61 (Tesla P40): gemvq_pair, moe_gemv and moe_gemv_blocks request the shared memory of x for a pre-quantized x too (stage_xq in kernels.cu copies it there: its global reads were half the decode speed on the P40).
@@ -1699,7 +1700,12 @@ impl Backend for Gpu {
     }
 
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
-        launch!(self, "rms_norm", cfg((rows as u32, 1), 512, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32);
+        // Pascal (sm_61): a row of at most 128 (256) values takes 128 (256) threads instead of 512. Only the first
+        // min(n, 256) threads sum a short row and block_sum pads the warp sums with zeros, so the result is the same
+        // bits; a block is small enough for an SM to hold 16 rows in flight instead of 4. It is the per-head Q and K
+        // norms of Qwen3 (128 values a row): 3656 us for the 131,072 q rows of a 4096-token prefill before, at 37 GB/s.
+        let bs: u32 = if !self.pascal || n > 256 { 512 } else if n > 128 { 256 } else { 128 };
+        launch!(self, "rms_norm", cfg((rows as u32, 1), bs, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32);
         Ok(())
     }
 
