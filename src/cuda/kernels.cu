@@ -1,6 +1,7 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
 // Change history: 20261206-0244 Pascal sm_61 (Tesla P40): with the rotated V cache (V_MODE >= 4) the head_dim 256 prefill tile keeps 8 keys (FA_BK_FOR): the kernel's 4 KB static tro tile left no room for 16 in 48 KB, and the launch failed.
+// Change history: 20261206-1047 Pascal sm_61 (Tesla P40): the P * V step of attn_prefill_t runs its 16 key pairs through one rolled loop body; unrolled it was 53 KB of straight-line code the instruction cache cannot hold, and the prefill attention kernel took 1.9x (head_dim 128) and 1.7x (head_dim 256) the time. Same operations in the same order: bit-identical.
 // Change history: 20261206-0135 Pascal sm_61 (Tesla P40): attn_prefill_t multiplies P * V in FP32 (f16x2 arithmetic runs at 1/64 of the FP32 rate there): key pairs outside, 8 V dims per 128-bit read widened on the fly, accumulators o8[dd][16] (row g at j, g + 8 at 8 + j; dims dd * 32 + 8 * t4 + j).
 // Change history: 20261205-1835 Pascal sm_61 (Tesla P40): the GEMV kernels copy a pre-quantized x into shared memory (stage_xq; its global reads were half the decode speed), moe_gemv vector k / xg of its vectors (stage_xq_moe: all rows, then all scales); gemv_row_q takes the Pascal reads for Q4_K, Q5_K and Q6_K (QS<T>::get_fast in gemv_row_q_pf: each byte is requested once).
 // Change history: 20261205-1120 Pascal sm_61 (Tesla P40): strata_nanosleep for the mailbox waits; STRATA_PASCAL 16-key unpadded head_dim 256 prefill tile.
@@ -6632,25 +6633,33 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         // against 21,992 cycles a block-tile). V stays an f16 tile, read 8 dims (one uint4) at a time and widened on the
         // fly: an f32 tile is only a tenth faster at head_dim 128 (4550) and has no room in the head_dim 256 tile.
         if (!skip) {
+            u32 pe[FA_BKL / 8][2];
 #pragma unroll
-            for (int nt = 0; nt < FA_BKL / 8; nt++) {
-                u32 e0 = h2pack(s[nt][0], s[nt][1]), e1 = h2pack(s[nt][2], s[nt][3]);
+            for (int nt = 0; nt < FA_BKL / 8; nt++) { pe[nt][0] = h2pack(s[nt][0], s[nt][1]); pe[nt][1] = h2pack(s[nt][2], s[nt][3]); }
+            // All the key pairs go through one loop body. Unrolled, the step is 53 KB of straight-line code at head_dim
+            // 128 (16 pairs x 330 instructions), more than the P40's instruction cache holds, and the warp waited on
+            // every line: 27,020 cycles a warp-tile unrolled against 10,190 rolled at the Qwen3-4B shape (clock64 marks
+            // around the phases, 20261206); the whole kernel ran 1.9x (head_dim 128) and 1.7x (head_dim 256) slower.
+            // The loop keeps the order of the products, so the results are the same bits.
+#pragma unroll 1
+            for (int ns = 0; ns < FA_BKL / 2; ns++) {
+                const int nt = ns >> 2, src = ns & 3;
+                u32 e0 = 0, e1 = 0;
 #pragma unroll
-                for (int src = 0; src < 4; src++) {
-                    // keys nt * 8 + 2 * src (x) and + 1 (y) of row g (a) and row g + 8 (b), every lane's copy in f16
-                    float2 a = ink_h2f2(__shfl_sync(0xffffffff, e0, 4 * g + src)), b = ink_h2f2(__shfl_sync(0xffffffff, e1, 4 * g + src));
-                    const uint4* vp = (const uint4*)(vs + (nt * 8 + 2 * src) * PQ + 8 * t4);
+                for (int k = 0; k < FA_BKL / 8; k++) if (k == nt) { e0 = pe[k][0]; e1 = pe[k][1]; }
+                // keys nt * 8 + 2 * src (x) and + 1 (y) of row g (a) and row g + 8 (b), every lane's copy in f16
+                float2 a = ink_h2f2(__shfl_sync(0xffffffff, e0, 4 * g + src)), b = ink_h2f2(__shfl_sync(0xffffffff, e1, 4 * g + src));
+                const uint4* vp = (const uint4*)(vs + (nt * 8 + 2 * src) * PQ + 8 * t4);
 #pragma unroll
-                    for (int dd = 0; dd < HD / 32; dd++) {
-                        uint4 x = vp[dd * 4], y = vp[PQ / 8 + dd * 4];
-                        float2 x0 = ink_h2f2(x.x), x1 = ink_h2f2(x.y), x2 = ink_h2f2(x.z), x3 = ink_h2f2(x.w);
-                        float2 y0 = ink_h2f2(y.x), y1 = ink_h2f2(y.y), y2 = ink_h2f2(y.z), y3 = ink_h2f2(y.w);
-                        float xv[8] = {x0.x, x0.y, x1.x, x1.y, x2.x, x2.y, x3.x, x3.y}, yv[8] = {y0.x, y0.y, y1.x, y1.y, y2.x, y2.y, y3.x, y3.y};
+                for (int dd = 0; dd < HD / 32; dd++) {
+                    uint4 x = vp[dd * 4], y = vp[PQ / 8 + dd * 4];
+                    float2 x0 = ink_h2f2(x.x), x1 = ink_h2f2(x.y), x2 = ink_h2f2(x.z), x3 = ink_h2f2(x.w);
+                    float2 y0 = ink_h2f2(y.x), y1 = ink_h2f2(y.y), y2 = ink_h2f2(y.z), y3 = ink_h2f2(y.w);
+                    float xv[8] = {x0.x, x0.y, x1.x, x1.y, x2.x, x2.y, x3.x, x3.y}, yv[8] = {y0.x, y0.y, y1.x, y1.y, y2.x, y2.y, y3.x, y3.y};
 #pragma unroll
-                        for (int j = 0; j < 8; j++) {
-                            o8[dd][j] = fmaf(a.x, xv[j], o8[dd][j]); o8[dd][8 + j] = fmaf(b.x, xv[j], o8[dd][8 + j]);
-                            o8[dd][j] = fmaf(a.y, yv[j], o8[dd][j]); o8[dd][8 + j] = fmaf(b.y, yv[j], o8[dd][8 + j]);
-                        }
+                    for (int j = 0; j < 8; j++) {
+                        o8[dd][j] = fmaf(a.x, xv[j], o8[dd][j]); o8[dd][8 + j] = fmaf(b.x, xv[j], o8[dd][8 + j]);
+                        o8[dd][j] = fmaf(a.y, yv[j], o8[dd][j]); o8[dd][8 + j] = fmaf(b.y, yv[j], o8[dd][8 + j]);
                     }
                 }
             }
