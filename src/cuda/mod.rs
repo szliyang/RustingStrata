@@ -1,5 +1,7 @@
 //! CUDA context, NVRTC compile with a cubin disk cache, and launch wrappers for `kernels.cu`.
 //! One stream (plus a side stream for `batch`), event tracking off: buffers are passed to kernels as raw device pointers.
+// Change history: 20261206-1254 Pascal sm_61 (Tesla P40): rms_norm takes 128 (256) threads for rows of at most 128 (256) values (the per-head Q/K norms of Qwen3): same bits, an SM holds 16 such rows in flight instead of 4. Qwen3-4B prefill at pp 512 / 4096: 1344.6 / 1056.5 -> 1389.8 / 1083.1 tok/s.
+// Change history: 20261206-1241 Pascal sm_61 (Tesla P40): attn() launches the GQA4 decode kernel (head_dim 128, 4 query heads a KV head, f16 cache) below ATT_GQA_MIN too and skips the one-head kernel there; on a P40 it is the faster kernel at short contexts (25.4 against 13.7 us a layer at 512 positions); Qwen3-4B decode at pp 512 went from 65.9 to 68.5 tok/s.
 // Change history: 20261206-0244 Pascal sm_61 (Tesla P40): attn_prefill_smem_pascal takes the V mode; with the rotated V cache the head_dim 256 tile is 8 keys (the kernel's 4 KB static tro tile did not fit beside 16).
 // Change history: 20261206-0135 Pascal sm_61 (Tesla P40): the __dp4a line names the FP32 prefill attention (P * V of attn_prefill_t no longer uses f16x2 there).
 // Change history: 20261205-1652 Pascal sm_61 (Tesla P40): gemvq_pair, moe_gemv and moe_gemv_blocks request the shared memory of x for a pre-quantized x too (stage_xq in kernels.cu copies it there: its global reads were half the decode speed on the P40).
@@ -1130,6 +1132,12 @@ impl Gpu {
         let ns = if kvt != 0 { ns1 } else { ATT_SPLITS };
         let pz = (nh * ns * (hd + 2)) as i32;  // a token's partials, as attn_merge strides them
         // gq_min i32::MAX or 0 fixes the regime, so the kernel that would exit at once is not launched.
+        // Pascal (sm_61), the G = 4 head_dim 128 kernel of the f16 cache (Qwen3-4B, Llama 3 8B): below ATT_GQA_MIN the
+        // one-head kernel is not launched, the GQA4 one serves the short contexts too, and the merge counts its splits.
+        // Measured on a P40 with Qwen3-4B (decprof, 20261206), the kernel alone at 512 positions: the one-head kernel
+        // with its 16 splits takes 25.4 us against 13.7 for GQA4 with 8 working splits (the kernels keep fewer working
+        // splits on Pascal while a sequence is short). Other architectures keep ATT_GQA_MIN as before.
+        let gq_min = if self.pascal && g == 4 && hd == 128 && self.kv_k_mode == 0 && self.kv_v_mode == 0 && gq_min == i32::MAX { 0 } else { gq_min };
         if gq_min != 0 { launch!(self, &format!("attn_decode_{hd}"), cfg(((nh * nt) as u32, ns1 as u32), 256, (8 * hd * 4) as u32), q, kc, vc, part, step, nh as i32, nkv as i32, hd as i32, scale, gq_min, pz, nt as i32, sel, sst as i32, sink, win as i32, kvt); }
         // attn_decode_gqa with the f16 cache at head_dim 128 or 256 also holds 2 chunks of K and V for its cp.async,
         // attn_decode_gqa4_128 one. Turing (sm_75) has 64 KB of shared memory a block: the head_dim 256 chunks do
@@ -1699,7 +1707,12 @@ impl Backend for Gpu {
     }
 
     fn rms_norm_q(&self, x: u64, x_stride: usize, w: u64, out: u64, out_stride: usize, n: usize, rows: usize, eps: f32, xq: u64, res: u64) -> anyhow::Result<()> {
-        launch!(self, "rms_norm", cfg((rows as u32, 1), 512, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32);
+        // Pascal (sm_61): a row of at most 128 (256) values takes 128 (256) threads instead of 512. Only the first
+        // min(n, 256) threads sum a short row and block_sum pads the warp sums with zeros, so the result is the same
+        // bits; a block is small enough for an SM to hold 16 rows in flight instead of 4. It is the per-head Q and K
+        // norms of Qwen3 (128 values a row): 3656 us for the 131,072 q rows of a 4096-token prefill before, at 37 GB/s.
+        let bs: u32 = if !self.pascal || n > 256 { 512 } else if n > 128 { 256 } else { 128 };
+        launch!(self, "rms_norm", cfg((rows as u32, 1), bs, 0), x, x_stride as i32, w, out, out_stride as i32, n as i32, eps, xq, res, 1i32);
         Ok(())
     }
 

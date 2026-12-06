@@ -1,6 +1,8 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
 // Change history: 20261206-0244 Pascal sm_61 (Tesla P40): with the rotated V cache (V_MODE >= 4) the head_dim 256 prefill tile keeps 8 keys (FA_BK_FOR): the kernel's 4 KB static tro tile left no room for 16 in 48 KB, and the launch failed.
+// Change history: 20261206-1241 Pascal sm_61 (Tesla P40): attn_decode_t (GQA entry) and attn_merge keep 64 positions a working split, at least 4, on Pascal: the GQA4 kernel of Qwen3-4B now also serves the contexts below ATT_GQA_MIN (the Rust launch), where 32 splits of a few positions each cost twice the time (13.7 against 27.6 us a layer at 512 positions); Qwen3-4B decode at pp 512 in the engine went from 65.9 to 68.5 tok/s.
+// Change history: 20261206-1047 Pascal sm_61 (Tesla P40): the P * V step of attn_prefill_t runs its 16 key pairs through one rolled loop body; unrolled it was 53 KB of straight-line code the instruction cache cannot hold, and the prefill attention kernel took 1.9x (head_dim 128) and 1.7x (head_dim 256) the time. Same operations in the same order: bit-identical.
 // Change history: 20261206-0135 Pascal sm_61 (Tesla P40): attn_prefill_t multiplies P * V in FP32 (f16x2 arithmetic runs at 1/64 of the FP32 rate there): key pairs outside, 8 V dims per 128-bit read widened on the fly, accumulators o8[dd][16] (row g at j, g + 8 at 8 + j; dims dd * 32 + 8 * t4 + j).
 // Change history: 20261205-1835 Pascal sm_61 (Tesla P40): the GEMV kernels copy a pre-quantized x into shared memory (stage_xq; its global reads were half the decode speed), moe_gemv vector k / xg of its vectors (stage_xq_moe: all rows, then all scales); gemv_row_q takes the Pascal reads for Q4_K, Q5_K and Q6_K (QS<T>::get_fast in gemv_row_q_pf: each byte is requested once).
 // Change history: 20261205-1120 Pascal sm_61 (Tesla P40): strata_nanosleep for the mailbox waits; STRATA_PASCAL 16-key unpadded head_dim 256 prefill tile.
@@ -5742,7 +5744,18 @@ __device__ void attn_decode_llama(const float* q, const u16* kc, const u16* vc, 
 // KV1: one chunk buffer, whose K and V halves each lane refills with the next chunk as soon as it has read them
 // into registers.
 // sel (QSA): when not null and sel[0] >= 0, the block attends to the sel[0] cells sel[1 ..] instead of 0 ..= step[0].
-template <int PER, int G, bool CP = false, bool KV1 = false>
+#if STRATA_PASCAL
+// SP: a GQA entry point keeps fewer working splits while a sequence is short (attn_merge follows); the one-head entry
+// keeps all of its. Only Pascal compiles the parameter, so the other builds see the source they had.
+#define ATT_SP , bool SP = false
+#define ATT_SP_GQA , false, true
+#define ATT_SP4 , true
+#else
+#define ATT_SP
+#define ATT_SP_GQA
+#define ATT_SP4
+#endif
+template <int PER, int G, bool CP = false, bool KV1 = false ATT_SP>
 __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, float* part, const int* step,
                               const int* sel, int nh, int nkv, float scale, int bx, int win) {
     constexpr int hd = PER * 32, C = 32, J = C / 8;  // positions per chunk, per warp
@@ -5754,6 +5767,18 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
     int base = sel ? 0 : (win > 0 ? max(step[0] + 1 - win, 0) : 0);
     auto cell = [&](int i) { return sel ? sel[1 + i] : base + i; };
     int n_pos = sel ? sel[0] : step[0] + 1 - base, ns = gridDim.y, per_s = max((n_pos + ns - 1) / ns, 16);
+#if STRATA_PASCAL
+    // Pascal (sm_61), the GQA entry: a short sequence keeps 64 positions a working split, and at least 4 working
+    // splits. The launch and the strides keep gridDim.y splits; the blocks past the working ones find p0 >= n_pos and
+    // write empty partials. attn_merge applies the same rule to the GQA regime (not with the llama q8 cache, which has
+    // its own split count). A P40 with Qwen3-4B (head_dim 128,
+    // 4 query heads a KV head), the kernel alone (decprof, 20261206): at 512 positions the GQA4 kernel takes 13.7 us
+    // with 8 working splits against 27.6 us with all 32.
+    if constexpr (SP) {
+        const int sp = min(ns, max(4, (n_pos + 63) / 64));
+        per_s = max((n_pos + sp - 1) / sp, 16);
+    }
+#endif
     int p0 = blockIdx.y * per_s, p1 = min(n_pos, p0 + per_s);
     if (p0 >= n_pos) {  // empty split
         for (int i = 0; i < G; i++)
@@ -5933,7 +5958,7 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
 #define ATT_TOK int t = blockIdx.x % nt; q += (size_t)t * nh * hd; part += (size_t)t * pz; step += 2 * t; if (sel) sel += (size_t)t * sst; \
                 if (kvt) { kc = (const u16*)kvt[2 * t]; vc = (const u16*)kvt[2 * t + 1]; }
 #define ATT_RUN(G) attn_decode_t<PER, G>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
-#define ATT_RUN_CP(G) attn_decode_t<PER, G, (K_MODE == 0 && V_MODE == 0) && (PER == 4 || (PER == 8 && __CUDA_ARCH__ >= 800))>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
+#define ATT_RUN_CP(G) attn_decode_t<PER, G, (K_MODE == 0 && V_MODE == 0) && (PER == 4 || (PER == 8 && __CUDA_ARCH__ >= 800)) ATT_SP_GQA>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
 #define DEF_ATT(HD)                                                                                          \
     extern "C" __global__ void attn_decode_##HD(ATT_ARGS) {                                                  \
         constexpr int PER = HD / 32; ATT_TOK                                                                 \
@@ -5957,11 +5982,16 @@ DEF_ATT(64) DEF_ATT(128) DEF_ATT(256) DEF_ATT(512)
 extern "C" __global__ void __launch_bounds__(256, 3) attn_decode_gqa4_128(ATT_ARGS) {
     constexpr int PER = 4; ATT_TOK
     if (step[0] + 1 < gq_min) return;
-    if constexpr (K_MODE == 0 && V_MODE == 0) attn_decode_t<PER, 4, true, true>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win);
+    if constexpr (K_MODE == 0 && V_MODE == 0) attn_decode_t<PER, 4, true, true ATT_SP4>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win);
 }
 
 // grid = query heads: out = (sum of split partials) / (sum of split sums) * sigmoid(gate), gate skipped when qg is null. Split 0 is never empty.
 // xq not null: out is also quantized there as quant_xq does (not under LLAMA_Q8, whose scales span 256 values).
+#if STRATA_PASCAL && !LLAMA_Q8
+#define ATT_NSW nsw  // attn_merge: the working splits, fewer than the launched ones while a sequence is short
+#else
+#define ATT_NSW ns
+#endif
 extern "C" __global__ void attn_merge(const float* part, const float* qg, float* out, int hd, int ns, const int* step,
                                        int ns1, int gq_min, signed char* xq, const float* sink) {
     int h = blockIdx.x;
@@ -5969,24 +5999,29 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
     if (qg) qg += (size_t)blockIdx.z * gridDim.x * 2 * hd;
     out += (size_t)blockIdx.z * gridDim.x * hd;
     if (step[0] + 1 < gq_min) ns = ns1;  // attn_decode ran, not attn_decode_gqa
+#if STRATA_PASCAL && !LLAMA_Q8
+    // The GQA entry of this build keeps fewer working splits while a sequence is short (attn_decode_t): the loops stop
+    // at the working count; the stride of a head stays the launched count.
+    const int nsw = step[0] + 1 < gq_min ? ns : min(ns, max(4, (step[0] + 1 + 63) / 64));
+#endif
     const float* pp = part + (size_t)h * ns * (hd + 2);
     __shared__ float ws[256];  // split max, then split weight (ns <= blockDim.x <= 256)
 #if V_MODE >= 4
     __shared__ float ro[512];  // ungated attention output in the rotated domain (hd <= 512)
 #endif
-    if (threadIdx.x < ns) ws[threadIdx.x] = pp[threadIdx.x * (hd + 2) + hd];
+    if (threadIdx.x < ATT_NSW) ws[threadIdx.x] = pp[threadIdx.x * (hd + 2) + hd];
     __syncthreads();
     float M = -INFINITY, L = 0.0f;
-    for (int s = 0; s < ns; s++) M = fmaxf(M, ws[s]);
+    for (int s = 0; s < ATT_NSW; s++) M = fmaxf(M, ws[s]);
     if (sink) M = fmaxf(M, sink[h]);
     __syncthreads();
-    if (threadIdx.x < ns) ws[threadIdx.x] = expf(ws[threadIdx.x] - M);
+    if (threadIdx.x < ATT_NSW) ws[threadIdx.x] = expf(ws[threadIdx.x] - M);
     __syncthreads();
-    for (int s = 0; s < ns; s++) L += pp[s * (hd + 2) + hd + 1] * ws[s];
+    for (int s = 0; s < ATT_NSW; s++) L += pp[s * (hd + 2) + hd + 1] * ws[s];
     if (sink) L += expf(sink[h] - M);
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {
         float o = 0.0f;
-        for (int s = 0; s < ns; s++) o += pp[s * (hd + 2) + d] * ws[s];
+        for (int s = 0; s < ATT_NSW; s++) o += pp[s * (hd + 2) + d] * ws[s];
         o = o / L;
 #if V_MODE >= 4
         ro[d] = o;  // keep the ungated value: inverse WHT must run before the Q gate
@@ -6632,25 +6667,33 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         // against 21,992 cycles a block-tile). V stays an f16 tile, read 8 dims (one uint4) at a time and widened on the
         // fly: an f32 tile is only a tenth faster at head_dim 128 (4550) and has no room in the head_dim 256 tile.
         if (!skip) {
+            u32 pe[FA_BKL / 8][2];
 #pragma unroll
-            for (int nt = 0; nt < FA_BKL / 8; nt++) {
-                u32 e0 = h2pack(s[nt][0], s[nt][1]), e1 = h2pack(s[nt][2], s[nt][3]);
+            for (int nt = 0; nt < FA_BKL / 8; nt++) { pe[nt][0] = h2pack(s[nt][0], s[nt][1]); pe[nt][1] = h2pack(s[nt][2], s[nt][3]); }
+            // All the key pairs go through one loop body. Unrolled, the step is 53 KB of straight-line code at head_dim
+            // 128 (16 pairs x 330 instructions), more than the P40's instruction cache holds, and the warp waited on
+            // every line: 27,020 cycles a warp-tile unrolled against 10,190 rolled at the Qwen3-4B shape (clock64 marks
+            // around the phases, 20261206); the whole kernel ran 1.9x (head_dim 128) and 1.7x (head_dim 256) slower.
+            // The loop keeps the order of the products, so the results are the same bits.
+#pragma unroll 1
+            for (int ns = 0; ns < FA_BKL / 2; ns++) {
+                const int nt = ns >> 2, src = ns & 3;
+                u32 e0 = 0, e1 = 0;
 #pragma unroll
-                for (int src = 0; src < 4; src++) {
-                    // keys nt * 8 + 2 * src (x) and + 1 (y) of row g (a) and row g + 8 (b), every lane's copy in f16
-                    float2 a = ink_h2f2(__shfl_sync(0xffffffff, e0, 4 * g + src)), b = ink_h2f2(__shfl_sync(0xffffffff, e1, 4 * g + src));
-                    const uint4* vp = (const uint4*)(vs + (nt * 8 + 2 * src) * PQ + 8 * t4);
+                for (int k = 0; k < FA_BKL / 8; k++) if (k == nt) { e0 = pe[k][0]; e1 = pe[k][1]; }
+                // keys nt * 8 + 2 * src (x) and + 1 (y) of row g (a) and row g + 8 (b), every lane's copy in f16
+                float2 a = ink_h2f2(__shfl_sync(0xffffffff, e0, 4 * g + src)), b = ink_h2f2(__shfl_sync(0xffffffff, e1, 4 * g + src));
+                const uint4* vp = (const uint4*)(vs + (nt * 8 + 2 * src) * PQ + 8 * t4);
 #pragma unroll
-                    for (int dd = 0; dd < HD / 32; dd++) {
-                        uint4 x = vp[dd * 4], y = vp[PQ / 8 + dd * 4];
-                        float2 x0 = ink_h2f2(x.x), x1 = ink_h2f2(x.y), x2 = ink_h2f2(x.z), x3 = ink_h2f2(x.w);
-                        float2 y0 = ink_h2f2(y.x), y1 = ink_h2f2(y.y), y2 = ink_h2f2(y.z), y3 = ink_h2f2(y.w);
-                        float xv[8] = {x0.x, x0.y, x1.x, x1.y, x2.x, x2.y, x3.x, x3.y}, yv[8] = {y0.x, y0.y, y1.x, y1.y, y2.x, y2.y, y3.x, y3.y};
+                for (int dd = 0; dd < HD / 32; dd++) {
+                    uint4 x = vp[dd * 4], y = vp[PQ / 8 + dd * 4];
+                    float2 x0 = ink_h2f2(x.x), x1 = ink_h2f2(x.y), x2 = ink_h2f2(x.z), x3 = ink_h2f2(x.w);
+                    float2 y0 = ink_h2f2(y.x), y1 = ink_h2f2(y.y), y2 = ink_h2f2(y.z), y3 = ink_h2f2(y.w);
+                    float xv[8] = {x0.x, x0.y, x1.x, x1.y, x2.x, x2.y, x3.x, x3.y}, yv[8] = {y0.x, y0.y, y1.x, y1.y, y2.x, y2.y, y3.x, y3.y};
 #pragma unroll
-                        for (int j = 0; j < 8; j++) {
-                            o8[dd][j] = fmaf(a.x, xv[j], o8[dd][j]); o8[dd][8 + j] = fmaf(b.x, xv[j], o8[dd][8 + j]);
-                            o8[dd][j] = fmaf(a.y, yv[j], o8[dd][j]); o8[dd][8 + j] = fmaf(b.y, yv[j], o8[dd][8 + j]);
-                        }
+                    for (int j = 0; j < 8; j++) {
+                        o8[dd][j] = fmaf(a.x, xv[j], o8[dd][j]); o8[dd][8 + j] = fmaf(b.x, xv[j], o8[dd][8 + j]);
+                        o8[dd][j] = fmaf(a.y, yv[j], o8[dd][j]); o8[dd][8 + j] = fmaf(b.y, yv[j], o8[dd][8 + j]);
                     }
                 }
             }
