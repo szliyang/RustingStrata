@@ -1,5 +1,6 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
+// Change history: 20261206-1241 Pascal sm_61 (Tesla P40): attn_decode_t (GQA entry) and attn_merge keep 64 positions a working split, at least 4, on Pascal: the GQA4 kernel of Qwen3-4B now also serves the contexts below ATT_GQA_MIN (the Rust launch).
 // Change history: 20261206-1047 Pascal sm_61 (Tesla P40): attn_prefill_t uses uint2 FP32 Q * K and a single rolled FP32 P * V loop body (avoids 1/64 f16x2 rate and 53 KB icache thrash).
 // Change history: 20261205-1835 Pascal sm_61 (Tesla P40): the GEMV kernels copy a pre-quantized x into shared memory (stage_xq; its global reads were half the decode speed), moe_gemv vector k / xg of its vectors (stage_xq_moe: all rows, then all scales); gemv_row_q takes the Pascal reads for Q4_K, Q5_K and Q6_K (QS<T>::get_fast in gemv_row_q_pf: each byte is requested once).
 
@@ -7070,7 +7071,18 @@ __device__ void attn_decode_llama(const float* q, const u16* kc, const u16* vc, 
 // KV1: one chunk buffer, whose K and V halves each lane refills with the next chunk as soon as it has read them
 // into registers.
 // sel (QSA): when not null and sel[0] >= 0, the block attends to the sel[0] cells sel[1 ..] instead of 0 ..= step[0].
-template <int PER, int G, bool CP = false, bool KV1 = false>
+#if STRATA_PASCAL
+// SP: a GQA entry point keeps fewer working splits while a sequence is short (attn_merge follows); the one-head entry
+// keeps all of its. Only Pascal compiles the parameter, so the other builds see the source they had.
+#define ATT_SP , bool SP = false
+#define ATT_SP_GQA , false, true
+#define ATT_SP4 , true
+#else
+#define ATT_SP
+#define ATT_SP_GQA
+#define ATT_SP4
+#endif
+template <int PER, int G, bool CP = false, bool KV1 = false ATT_SP>
 __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, float* part, const int* step,
                               const int* sel, int nh, int nkv, float scale, int bx, int win) {
     constexpr int hd = PER * 32, C = 32, J = C / 8;  // positions per chunk, per warp
@@ -7082,6 +7094,18 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
     int base = sel ? 0 : (win > 0 ? max(step[0] + 1 - win, 0) : 0);
     auto cell = [&](int i) { return sel ? sel[1 + i] : base + i; };
     int n_pos = sel ? sel[0] : step[0] + 1 - base, ns = gridDim.y, per_s = max((n_pos + ns - 1) / ns, 16);
+#if STRATA_PASCAL
+    // Pascal (sm_61), the GQA entry: a short sequence keeps 64 positions a working split, and at least 4 working
+    // splits. The launch and the strides keep gridDim.y splits; the blocks past the working ones find p0 >= n_pos and
+    // write empty partials. attn_merge applies the same rule to the GQA regime (not with the llama q8 cache, which has
+    // its own split count). A P40 with Qwen3-4B (head_dim 128,
+    // 4 query heads a KV head), the kernel alone (decprof, 20261206): at 512 positions the GQA4 kernel takes 13.7 us
+    // with 8 working splits against 27.6 us with all 32.
+    if constexpr (SP) {
+        const int sp = min(ns, max(4, (n_pos + 63) / 64));
+        per_s = max((n_pos + sp - 1) / sp, 16);
+    }
+#endif
     int p0 = blockIdx.y * per_s, p1 = min(n_pos, p0 + per_s);
     if (p0 >= n_pos) {  // empty split
         for (int i = 0; i < G; i++)
@@ -7263,7 +7287,7 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
 #define ATT_RUN(G) attn_decode_t<PER, G>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
 // The HIP launcher has no cp.async staging and asks for no K/V shared chunks (src/hip/mod.rs), so the HIP build must
 // not instantiate them: a CP kernel would write past the end of that block's shared memory.
-#define ATT_RUN_CP(G) attn_decode_t<PER, G, !STRATA_HIP && (K_MODE == 0 && V_MODE == 0) && (PER == 4 || (PER == 8 && __CUDA_ARCH__ >= 800))>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
+#define ATT_RUN_CP(G) attn_decode_t<PER, G, !STRATA_HIP && (K_MODE == 0 && V_MODE == 0) && (PER == 4 || (PER == 8 && __CUDA_ARCH__ >= 800)) ATT_SP_GQA>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
 #define DEF_ATT(HD)                                                                                          \
     extern "C" __global__ void attn_decode_##HD(ATT_ARGS) {                                                  \
         constexpr int PER = HD / 32; ATT_TOK                                                                 \
@@ -7287,11 +7311,16 @@ DEF_ATT(64) DEF_ATT(128) DEF_ATT(256) DEF_ATT(512)
 extern "C" __global__ void __launch_bounds__(256, 3) attn_decode_gqa4_128(ATT_ARGS) {
     constexpr int PER = 4; ATT_TOK
     if (step[0] + 1 < gq_min) return;
-    if constexpr (K_MODE == 0 && V_MODE == 0) attn_decode_t<PER, 4, true, true>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win);
+    if constexpr (K_MODE == 0 && V_MODE == 0) attn_decode_t<PER, 4, true, true ATT_SP4>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win);
 }
 
 // grid = query heads: out = (sum of split partials) / (sum of split sums) * sigmoid(gate), gate skipped when qg is null. Split 0 is never empty.
 // xq not null: out is also quantized there as quant_xq does (not under LLAMA_Q8, whose scales span 256 values).
+#if STRATA_PASCAL && !LLAMA_Q8
+#define ATT_NSW nsw  // attn_merge: the working splits, fewer than the launched ones while a sequence is short
+#else
+#define ATT_NSW ns
+#endif
 extern "C" __global__ void attn_merge(const float* part, const float* qg, float* out, int hd, int ns, const int* step,
                                        int ns1, int gq_min, signed char* xq, const float* sink) {
     int h = blockIdx.x;
@@ -7299,24 +7328,29 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
     if (qg) qg += (size_t)blockIdx.z * gridDim.x * 2 * hd;
     out += (size_t)blockIdx.z * gridDim.x * hd;
     if (step[0] + 1 < gq_min) ns = ns1;  // attn_decode ran, not attn_decode_gqa
+#if STRATA_PASCAL && !LLAMA_Q8
+    // The GQA entry of this build keeps fewer working splits while a sequence is short (attn_decode_t): the loops stop
+    // at the working count; the stride of a head stays the launched count.
+    const int nsw = step[0] + 1 < gq_min ? ns : min(ns, max(4, (step[0] + 1 + 63) / 64));
+#endif
     const float* pp = part + (size_t)h * ns * (hd + 2);
     __shared__ float ws[256];  // split max, then split weight (ns <= blockDim.x <= 256)
 #if V_MODE >= 4
     __shared__ float ro[512];  // ungated attention output in the rotated domain (hd <= 512)
 #endif
-    if (threadIdx.x < ns) ws[threadIdx.x] = pp[threadIdx.x * (hd + 2) + hd];
+    if (threadIdx.x < ATT_NSW) ws[threadIdx.x] = pp[threadIdx.x * (hd + 2) + hd];
     __syncthreads();
     float M = -INFINITY, L = 0.0f;
-    for (int s = 0; s < ns; s++) M = fmaxf(M, ws[s]);
+    for (int s = 0; s < ATT_NSW; s++) M = fmaxf(M, ws[s]);
     if (sink) M = fmaxf(M, sink[h]);
     __syncthreads();
-    if (threadIdx.x < ns) ws[threadIdx.x] = expf(ws[threadIdx.x] - M);
+    if (threadIdx.x < ATT_NSW) ws[threadIdx.x] = expf(ws[threadIdx.x] - M);
     __syncthreads();
-    for (int s = 0; s < ns; s++) L += pp[s * (hd + 2) + hd + 1] * ws[s];
+    for (int s = 0; s < ATT_NSW; s++) L += pp[s * (hd + 2) + hd + 1] * ws[s];
     if (sink) L += expf(sink[h] - M);
     for (int d = threadIdx.x; d < hd; d += blockDim.x) {
         float o = 0.0f;
-        for (int s = 0; s < ns; s++) o += pp[s * (hd + 2) + d] * ws[s];
+        for (int s = 0; s < ATT_NSW; s++) o += pp[s * (hd + 2) + d] * ws[s];
         o = o / L;
 #if V_MODE >= 4
         ro[d] = o;  // keep the ungated value: inverse WHT must run before the Q gate
