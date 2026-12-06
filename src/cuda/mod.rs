@@ -1,5 +1,8 @@
 //! CUDA context, NVRTC compile with a cubin disk cache, and launch wrappers for `kernels.cu`.
 //! One stream (plus a side stream for `batch`), event tracking off: buffers are passed to kernels as raw device pointers.
+// Change history: 20261206-0244 Pascal sm_61 (Tesla P40): attn_prefill_smem_pascal takes the V mode; with the rotated V cache the head_dim 256 tile is 8 keys (the kernel's 4 KB static tro tile did not fit beside 16).
+// Change history: 20261206-0135 Pascal sm_61 (Tesla P40): the __dp4a line names the FP32 prefill attention (P * V of attn_prefill_t no longer uses f16x2 there).
+// Change history: 20261205-1652 Pascal sm_61 (Tesla P40): gemvq_pair, moe_gemv and moe_gemv_blocks request the shared memory of x for a pre-quantized x too (stage_xq in kernels.cu copies it there: its global reads were half the decode speed on the P40).
 // Change history: 20261205-1120 Pascal sm_61 (Tesla P40): min_arch_error from sm_61, turing_fma forced (MMA_FMA + __dp4a), Gpu.pascal (48 KB shared memory, attn_prefill_smem_pascal), no carveout before Volta.
 
 use crate::quant::{GgmlType, tables::*};
@@ -409,8 +412,10 @@ pub(crate) fn attn_prefill_smem_bk(hd: usize, bk: usize) -> usize {
 }
 
 /// `attn_prefill_smem` for Pascal at head_dim 256: 16 keys like Turing, every row unpadded (`PQ` in
-/// `attn_prefill_t`) and no Volta P staging tile: exactly the 48 KiB a block has there.
-fn attn_prefill_smem_pascal() -> usize { 2 * (FA_BQ + 2 * 16) * 256 }
+/// `attn_prefill_t`) and no Volta P staging tile: exactly the 48 KiB a block has there. The rotated V cache
+/// (`v_mode >= 4`, `--kv turbo*`) gives the kernel a 4 KiB static tile (`tro`) on top, so its tile keeps 8 keys
+/// (`FA_BK_FOR` in kernels.cu).
+fn attn_prefill_smem_pascal(v_mode: u32) -> usize { 2 * (FA_BQ + 2 * if v_mode >= 4 { 8 } else { 16 }) * 256 }
 
 /// The user-facing error for a device `cc` with an NVRTC that cannot target it, `None` when the pair is fine.
 /// CUDA 13 dropped Volta (and older), not Turing, so an sm_70 device must be compiled by NVRTC 12.x; saying it here keeps NVRTC's own
@@ -733,7 +738,7 @@ impl Gpu {
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
-        if dp4a_gemm { crate::say!("cuda device {device}: {} native __dp4a prefill GEMM + f16x2 prefill attention enabled", if pascal { "Pascal" } else { "TU11x" }); }
+        if dp4a_gemm { crate::say!("cuda device {device}: {} native __dp4a prefill GEMM + {} prefill attention enabled", if pascal { "Pascal" } else { "TU11x" }, if pascal { "FP32" } else { "f16x2" }); }
         let turing = !int8_mma && (maj, min) >= (7, 5);
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
         // possibly less (reserve), and shared with the function's static part. Never a constant.
@@ -750,7 +755,7 @@ impl Gpu {
             // Turing and Pascal run the head_dim 256 prefill attention at 16 keys a tile (FA_BK_FOR in kernels.cu).
             let need = match need {
                 Some((fam, _)) if n == "attn_prefill_256" && turing => Some((fam, attn_prefill_smem_bk(256, 16))),
-                Some((fam, _)) if n == "attn_prefill_256" && pascal => Some((fam, attn_prefill_smem_pascal())),
+                Some((fam, _)) if n == "attn_prefill_256" && pascal => Some((fam, attn_prefill_smem_pascal(kv_v_mode))),
                 x => x };
             let set = need.and_then(|(_, need)| dyn_shmem_optin(need, stat, optin));
             if let Some(v) = set {
@@ -1092,11 +1097,13 @@ impl Gpu {
         let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
         let per = c.shared_mem_bytes;
-        c.shared_mem_bytes = if xq == 0 { per * nt as u32 } else { 0 };
+        // Pascal copies a pre-quantized x into shared memory too (stage_xq in kernels.cu), so it asks for the same bytes.
+        let staged = xq == 0 || self.pascal;
+        c.shared_mem_bytes = if staged { per * nt as u32 } else { 0 };
         c.grid_dim.2 = z;
         // Turing has 64 KB of opt-in shared memory, less than gemvn's nt cached x rows need for wide matrices
         // (4 x 17408 columns is 77 KB). Run one token at a time there instead of failing the launch.
-        if xq == 0 && c.shared_mem_bytes > self.max_smem {
+        if staged && c.shared_mem_bytes > self.max_smem {
             c.shared_mem_bytes = per;
             for t in 0..nt {
                 let (xt, yt) = (x + 4 * t as u64 * x_stride as u64, y + 4 * t as u64 * y_stride as u64);
@@ -1659,7 +1666,7 @@ impl Backend for Gpu {
         }
         let (w2, y2) = pair.unwrap_or((0, 0));
         c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
-        if xq != 0 { c.shared_mem_bytes = 0; }
+        if xq != 0 && !self.pascal { c.shared_mem_bytes = 0; }
         launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw, w2, y2, xq);
         Ok(())
     }
@@ -1672,7 +1679,7 @@ impl Backend for Gpu {
         c.grid_dim.0 = rows.div_ceil(wpb * rpw) as u32;
         let (w2, y2) = pair.unwrap_or((0, 0));
         c.grid_dim.2 = if pair.is_some() { 2 } else { 1 };
-        if xq != 0 { c.shared_mem_bytes = 0; }
+        if xq != 0 && !self.pascal { c.shared_mem_bytes = 0; }
         launch!(self, &kn, c, w, ids, stride as i64, x, x_stride as i32, xg as i32, y, rows as i32, ncols, rpw as i32, w2, y2, xq);
         Ok(())
     }
@@ -1982,9 +1989,9 @@ impl Backend for Gpu {
 
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
-        // Turing and Pascal keep 16 keys a tile for head_dim 256 (see FA_BK_FOR in kernels.cu).
+        // Turing and Pascal keep 16 keys a tile for head_dim 256, Pascal 8 with the rotated V cache (FA_BK_FOR in kernels.cu).
         let bk = if (self.turing || self.pascal) && hd == 256 { 16 } else { FA_BK };
-        let smem = if self.pascal && hd == 256 { attn_prefill_smem_pascal() } else { attn_prefill_smem_bk(hd, bk) } as u32;
+        let smem = if self.pascal && hd == 256 { attn_prefill_smem_pascal(self.kv_v_mode) } else { attn_prefill_smem_bk(hd, bk) } as u32;
         launch!(self, &format!("attn_prefill_{hd}"), cfg((t.div_ceil(64) as u32, nh as u32), 128, smem),
             q, kc, vc, qg, out, step, t as i32, nh as i32, nkv as i32, scale, qm, mw as i32, sink, win as i32);
         Ok(())
@@ -2330,7 +2337,10 @@ mod tests {
         for keep_tc in [false, true] {
             assert!(super::turing_fma("Tesla P40", (6, 1), false, keep_tc), "STRATA_GEMM_TC={keep_tc}");
         }
-        assert_eq!(super::attn_prefill_smem_pascal(), 48 << 10);
+        assert_eq!(super::attn_prefill_smem_pascal(0), 48 << 10);
+        // With the rotated V cache the kernel brings the 4 KiB `tro` tile: 8 keys a tile then, 4 KiB to spare.
+        assert_eq!(super::attn_prefill_smem_pascal(4), 2 * (super::FA_BQ + 2 * 8) * 256);
+        assert!(super::attn_prefill_smem_pascal(4) + 4096 <= 48 << 10);
         assert!(super::attn_prefill_smem(128) < 48 << 10 && super::attn_prefill_smem(64) < 48 << 10);
     }
 
