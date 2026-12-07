@@ -12,6 +12,8 @@ pub struct Request {
     pub host: String,
     pub auth: String,
     pub json: bool,
+    /// `application/x-www-form-urlencoded`.
+    pub form: bool,
     /// A reverse proxy's header is present (`Forwarded`, `X-Forwarded-*`, `X-Real-IP`): the peer address is the
     /// proxy's, not the client's.
     pub proxied: bool,
@@ -25,13 +27,17 @@ pub struct Request {
 
 /// Reads one request, with a `Content-Length` or a chunked body (`Transfer-Encoding: chunked`, which wins when both
 /// are present). Headers are capped at 64 KiB and the body at 8 MiB.
-pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
+pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> { read_request_with(r, &|_| false) }
+
+/// [`read_request`], but a saved chat may be 256 MiB and a sandbox file 48 MiB when `big` passes the request's head
+/// (its body still empty): the caller's guard, so a stranger cannot make the server hold that much.
+pub fn read_request_with(r: &mut impl BufRead, big: &dyn Fn(&Request) -> bool) -> anyhow::Result<Request> {
     let mut h = r.take(64 << 10);
     let mut line = String::new();
     h.read_line(&mut line)?;
     let mut it = line.split_whitespace();
     let (method, path) = (it.next().context("empty request")?.to_string(), it.next().context("no path")?.to_string());
-    let (mut len, mut host, mut auth, mut json, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false);
+    let (mut len, mut host, mut auth, mut json, mut form, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false, false);
     let (mut origin, mut cors_headers) = (String::new(), String::new());
     loop {
         line.clear();
@@ -47,7 +53,11 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             "authorization" => auth = v.to_string(),
             // The Anthropic API's key header (Claude Code with ANTHROPIC_API_KEY).
             "x-api-key" if auth.is_empty() => auth = format!("Bearer {v}"),
-            "content-type" => json = v.starts_with("application/json"),
+            "content-type" => {
+                let ty = v.split(';').next().unwrap_or_default().trim();
+                json = v.starts_with("application/json");
+                form = ty.eq_ignore_ascii_case("application/x-www-form-urlencoded");
+            }
             "forwarded" | "x-real-ip" => proxied = true,
             "origin" => origin = v.to_string(),
             "access-control-request-headers" => cors_headers = v.to_string(),
@@ -55,7 +65,14 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             _ => {}
         }
     }
-    const MAX: usize = 8 << 20;
+    // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more,
+    // but only from someone the guard lets in.
+    let mut q = Request { method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), queued: None };
+    let max: usize = match q.path.split('?').next().unwrap_or_default() {
+        "/api/chat" if q.method == "POST" && big(&q) => 256 << 20,
+        "/api/sandbox/file" if q.method == "POST" && big(&q) => 48 << 20,
+        _ => 8 << 20,
+    };
     // Never sized up front: memory follows the bytes that arrive, not the size the client claims. A short body is
     // still io's UnexpectedEof, the error `read_exact` gave.
     let mut body = Vec::new();
@@ -67,7 +84,7 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             if r.by_ref().take(1 << 10).read_line(&mut line)? == 0 { bail!("chunked body cut off"); }
             let n = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16).context("bad chunk size")?;
             if n == 0 { break; }
-            if n > MAX - body.len() { bail!("body too large"); }
+            if n > max - body.len() { bail!("body too large"); }
             let at = body.len();
             r.by_ref().take(n as u64).read_to_end(&mut body)?;
             if body.len() != at + n { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "chunked body cut off").into()); }
@@ -81,11 +98,12 @@ pub fn read_request(r: &mut impl BufRead) -> anyhow::Result<Request> {
             if t.read_line(&mut line)? == 0 || line.trim_end().is_empty() { break; }
         }
     } else {
-        if len > MAX { bail!("body too large"); }
+        if len > max { bail!("body too large"); }
         r.by_ref().take(len as u64).read_to_end(&mut body)?;
         if body.len() != len { return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "body cut off").into()); }
     }
-    Ok(Request { method, path, host, auth, json, proxied, origin, cors_headers, body, queued: None })
+    q.body = body;
+    Ok(q)
 }
 
 /// How long a whole request (headers and body) may take to arrive: an 8 MiB body still gets through at about 70 KB/s.
@@ -496,9 +514,18 @@ pub fn list_models(dir: &Path) -> Vec<(String, PathBuf, u64)> {
             files.push((id, std::fs::metadata(&p).map_or(0, |m| m.len())));
         }
     }
-    let mut out: Vec<_> = models(&files).into_iter().map(|(id, n)| (id.clone(), dir.join(id), n)).collect();
+    let mut out: Vec<_> = models(&files).into_iter().map(|(id, n)| (id.clone(), dir.join(id), n)).filter(|m| loads(&m.1)).collect();
     out.sort();
     out
+}
+
+/// Whether the GGUF at `p` is a model to load, not a file that only `--lora` (`general.type` "adapter") or
+/// `--draft-model` (a DFlash drafter) or `--mtp-model` (an MTP head) takes: the list leaves those out (issue #211).
+/// A file whose header does not read stays listed, so loading it says why.
+fn loads(p: &Path) -> bool {
+    let Ok(g) = crate::gguf::Gguf::head(p) else { return true };
+    let s = |k| g.meta.get(k).and_then(|v| v.as_str());
+    s("general.type") != Some("adapter") && s("general.architecture") != Some("dflash") && !g.is_mtp_head()
 }
 
 /// GGUF models that the Hugging Face hub cache (`hf download`, `huggingface_hub`, llama.cpp `-hf`) and llama.cpp's
@@ -738,14 +765,17 @@ pub fn chat_request(body: &[u8]) -> anyhow::Result<ChatRequest> {
 }
 
 impl ChatRequest {
-    /// `serve --reasoning-effort`: the effort of a request that names none; "none" turns its thinking off, as it does
-    /// in a request.
+    /// `serve --reasoning-effort`: the effort of a request that names none; skipped when the request turned thinking
+    /// off (`enable_thinking: false`, Anthropic `thinking.type: "disabled"`, or a grammar), and a default of "none",
+    /// "off", or 0 does not turn off a request that explicitly asked for thinking.
     pub fn default_effort(&mut self, effort: Option<&str>) {
-        if self.reasoning_effort.is_some() { return; }
+        if self.reasoning_effort.is_some() || self.think == Some(false) { return; }
         let Some(e) = effort else { return };
         let e = if e == "off" { "none" } else { e };
+        let off = e == "none" || e.parse::<f32>().is_ok_and(|n| n == 0.0);
+        if off && self.think == Some(true) { return; }
         self.reasoning_effort = Some(e.to_string());
-        if e == "none" { self.think = self.think.or(Some(false)); }
+        if e == "none" { self.think = Some(false); }
     }
 
     /// `serve --force-sampling`: forget the request's sampling fields, so the server's flags hold for clients (many
@@ -1225,6 +1255,47 @@ mod messages_tests {
         let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}]}"#);
         q.default_effort(None);
         assert_eq!((q.reasoning_effort, q.think), (None, None));
+    }
+
+    /// `--reasoning-effort` must not re-enable thinking on requests that disabled it (`enable_thinking: false`,
+    /// Anthropic `thinking.type: "disabled"`, or `response_format`/`grammar`), and `--reasoning-effort none|off|0`
+    /// must not override an explicit `enable_thinking: true` or Anthropic `thinking.type: "enabled"`.
+    #[test]
+    fn server_default_effort_respects_request_thinking_switch() {
+        let req = |b: &str| super::chat_request(b.as_bytes()).unwrap();
+        let anth = |b: &str| super::chat_request(&messages_body(b.as_bytes()).unwrap()).unwrap();
+
+        // Request explicitly turns thinking off (or uses response_format without enable_thinking: true).
+        for mut q in [
+            req(r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":false}}"#),
+            req(r#"{"messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}"#),
+            anth(r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"disabled"}}"#),
+        ] {
+            q.default_effort(Some("high"));
+            assert_eq!((q.reasoning_effort.as_deref(), q.think), (None, Some(false)));
+            assert_eq!(crate::inkling2::chat::parse_effort(q.reasoning_effort.as_deref(), q.think, true).unwrap(), "0");
+            assert_eq!(crate::kolibri::chat::effort(q.think, q.reasoning_effort.as_deref()), "none");
+        }
+
+        // Request explicitly turns thinking on: server default none/off/0 must not force thinking back off.
+        for srv in ["none", "off", "0", "0.0"] {
+            for mut q in [
+                req(r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":true}}"#),
+                anth(r#"{"model":"m","max_tokens":8,"messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":256}}"#),
+            ] {
+                q.default_effort(Some(srv));
+                assert_eq!((q.reasoning_effort.as_deref(), q.think), (None, Some(true)), "server default {srv}");
+                let (_, q4_think) = crate::chat::Template::Qwen4 { effort: None }.with_effort(q.reasoning_effort.as_deref(), q.think);
+                assert_eq!(q4_think, Some(true), "Qwen4 with server default {srv}");
+                assert_eq!(crate::inkling2::chat::parse_effort(q.reasoning_effort.as_deref(), q.think, false).unwrap(), "0.9", "Inkling 2 with server default {srv}");
+                assert_eq!(crate::kolibri::chat::effort(q.think, q.reasoning_effort.as_deref()), "high", "Kolibri with server default {srv}");
+            }
+        }
+
+        // A non-zero server default still supplies the effort level when the request enables thinking.
+        let mut q = req(r#"{"messages":[{"role":"user","content":"hi"}],"chat_template_kwargs":{"enable_thinking":true}}"#);
+        q.default_effort(Some("low"));
+        assert_eq!((q.reasoning_effort.as_deref(), q.think), (Some("low"), Some(true)));
     }
 
     /// `thinking` maps to the template's `enable_thinking`, both ways, and its budget to `thinking_budget`.
