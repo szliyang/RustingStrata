@@ -1,5 +1,6 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
+// Change history: 20261207-0137 Pascal sm_61 (Tesla P40): moe_gemv_s_iq2_xs and moe_gemv_s_iq3_xxs, the MoE expert GEMV of IQ2_XS (2048 columns) and IQ3_XXS (512 columns) with the rows staged in shared memory through 16-byte loads (35B-A3B, 8 experts a launch: 36.0 -> 30.6 us and 30.6 -> 18.7 us); the Rust launch picks them (mod.rs: moe_staged_cfg), the row-a-warp kernels are unchanged.
 // Change history: 20261206-0244 Pascal sm_61 (Tesla P40): with the rotated V cache (V_MODE >= 4) the head_dim 256 prefill tile keeps 8 keys (FA_BK_FOR): the kernel's 4 KB static tro tile left no room for 16 in 48 KB, and the launch failed.
 // Change history: 20261206-1241 Pascal sm_61 (Tesla P40): attn_decode_t (GQA entry) and attn_merge keep 64 positions a working split, at least 4, on Pascal: the GQA4 kernel of Qwen3-4B now also serves the contexts below ATT_GQA_MIN (the Rust launch), where 32 splits of a few positions each cost twice the time (13.7 against 27.6 us a layer at 512 positions); Qwen3-4B decode at pp 512 in the engine went from 65.9 to 68.5 tok/s.
 // Change history: 20261206-1047 Pascal sm_61 (Tesla P40): the P * V step of attn_prefill_t runs its 16 key pairs through one rolled loop body; unrolled it was 53 KB of straight-line code the instruction cache cannot hold, and the prefill attention kernel took 1.9x (head_dim 128) and 1.7x (head_dim 256) the time. Same operations in the same order: bit-identical.
@@ -1198,6 +1199,180 @@ QTYPES(DEF_DEQUANT)
     }
 FTYPES(DEF_FGEMV)
 
+#if STRATA_PASCAL
+// ---- MoE expert GEMV of IQ2_XS (2048 columns) and IQ3_XXS (512 columns): the rows go through shared memory ----
+// The row-a-warp kernel reads a super-block's three fields from global memory one by one and dequantizes as it goes, and
+// ptxas lays one warp's row out as one serial chain (every load exposes its latency), so an SM needs many resident warps,
+// which takes few registers. Here 16-byte vector loads bring each weight byte once into a tile buffer a warp in dynamic
+// shared memory, and the row is dequantized from there with the PRMT codebook and arithmetic signs (bit-identical to
+// gemv_row_q). Grid (gx, k, pair): block b of a matrix takes the tiles b, b + gx, ... and deals them round-robin to its 8
+// warps; the Rust launch makes gx * k * pair one wave of resident blocks over all matrices. XS: x is read from shared
+// memory a super-block (IQ2_XS: the fewer registers give 6 blocks of 256 threads an SM) or stays in registers (IQ3_XXS: 4
+// rows a tile, 4 blocks). FB: two dependency bars batch the shared loads (the sums leave the low 8 or 9 index bits and the
+// low 16 selector bits unchanged). Dynamic shared memory: 8 tile buffers, then x (cols int8 values, cols / 8 bytes of float
+// scales), copied from `xq` or quantized there. P40, Qwen3.6-35B-A3B, 8 experts a launch: IQ2_XS 512 x 2048 pair
+// 36.0 -> 30.6 us, IQ3_XXS 2048 x 512 30.6 -> 18.7 us.
+#define MS_LDS16(dst, reg, off) do { const u32 ad_ = (reg) + (off); asm volatile("ld.shared.u16 %0, [%1];" : "=h"(dst) : "r"(ad_)); } while (0)
+#define MS_LDS8(dst, reg, off) do { const u32 ad_ = (reg) + (off); asm volatile("ld.shared.u8 %0, [%1];" : "=h"(dst) : "r"(ad_)); } while (0)
+__device__ __forceinline__ u32 ms_sh32(const void* p) { return (u32)__cvta_generic_to_shared(p); }
+__device__ __forceinline__ u32 ms_lds32(u32 a) { u32 r; asm volatile("ld.shared.u32 %0, [%1];" : "=r"(r) : "r"(a)); return r; }   // the bits
+__device__ __forceinline__ void ms_lds64(u32* lo, u32* hi, u32 a) { asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];" : "=r"(*lo), "=r"(*hi) : "r"(a)); }
+__device__ __forceinline__ u32 ms_bfe(u32 a, u32 pos, u32 len) { u32 r; asm("bfe.u32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(pos), "r"(len)); return r; }
+__device__ __forceinline__ u32 ms_msk4(u32 x) { return (x * 0x00204081u) & 0x01010101u; }   // 0x01 in the byte of every set bit
+__device__ __forceinline__ u32 ms_code8(u32 v) { return v == 8 ? 0 : v == 25 ? 1 : 2; }
+__shared__ u32 s_ms_sg2[1024], s_ms_sg4[2048];   // the codebook of 4-bit selectors, two or four copies: one a group of 8 or 4 lanes
+template <int REP> __device__ __forceinline__ u32* ms_grid() { return REP == 2 ? s_ms_sg2 : s_ms_sg4; }
+template <int TY, int REP> __device__ __forceinline__ void ms_load() {
+    const int n = TY == 17 ? 512 : 256;
+    for (int i = threadIdx.x; i < n; i += 256) {
+        u32 r;
+        if (TY == 17) { u64 g = iq2xs_grid[i]; r = 0; for (int h = 0; h < 2; h++) for (int j = 0; j < 4; j++) r |= ms_code8((u32)(g >> (32 * h + 8 * j)) & 255) << (16 * h + 4 * j); }
+        else r = iq3xxs_grid[i];
+#pragma unroll
+        for (int c = 0; c < REP; c++) ms_grid<REP>()[c * n + i] = r;
+    }
+}
+// TY 17: IQ2_XS, a super-block of SBB = 74 bytes (d, 32 grid / sign indices, 8 scales); 18: IQ3_XXS, 98 bytes (d, 32 grid
+// indices, 32 bytes of sign indices and scales). NSB super-blocks = 256 columns each; RW rows a tile, GRP of them together.
+template <int TY, int SBB, int NSB, int RW, int GRP, int REP, bool XS, bool FB>
+__device__ __forceinline__ void moe_gemv_staged(u32* sm, const u8* w, const int* ids, long long stride, const float* x, int x_stride, int xg,
+                                                float* y, int rows, int cols, long long w2, long long y2, const signed char* xq) {
+    constexpr int BT = 256, RB = NSB * SBB, TB = RW * RB, W16 = TB / 16, NV = (W16 + 31) / 32, WPB = BT / 32;
+    constexpr int LG = REP == 2 ? 4 : 3, XOFF = WPB * TB;   // x follows the tile buffers
+    static_assert(TB % 16 == 0, "a tile must start 16-byte aligned in the matrix");
+    static_assert(RW % GRP == 0, "");
+    const int k = blockIdx.y, e = ids[k];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, l = lane & 3, b = blockIdx.x, nx = gridDim.x;
+    const u8* wm = w + e * stride + blockIdx.z * w2;
+    float* ym = (float*)((char*)y + blockIdx.z * y2) + (size_t)k * rows;
+    const int nt = (rows + RW - 1) / RW, imx = b < nt ? (nt - 1 - b) / nx : -1, mj = imx >= warp ? (imx - warp) / WPB + 1 : 0;   // this warp's tiles
+    const long long words = (long long)rows * RB >> 4;   // 16-byte words of the matrix
+    const bool live = e >= 0 && mj > 0;
+    uint4 pf[NV];
+    auto fetch = [&](int j, uint4 (&dst)[NV]) {   // a plain load: one asm volatile for it delivered wrong data on ptxas 12.4
+        const long long w0 = (long long)(b + nx * (warp + WPB * j)) * W16, n = min((long long)W16, words - w0);
+        const uint4* g = (const uint4*)(wm + (w0 << 4));
+#pragma unroll
+        for (int v = 0; v < NV; v++) { const int i = v * 32 + lane; dst[v] = live && (long long)i < n ? g[i] : make_uint4(0, 0, 0, 0); }
+    };
+    auto put = [&](const uint4 (&src)[NV]) {
+#pragma unroll
+        for (int v = 0; v < NV; v++) { const int i = v * 32 + lane; if (i < W16) ((uint4*)sm + warp * W16)[i] = src[v]; }
+    };
+    fetch(0, pf);
+    ms_load<TY, REP>();
+    signed char* const sxq = (signed char*)sm + XOFF;
+    const int tt = k / xg;   // this slot's token
+    int2 xr[NSB]; float xdr[NSB];
+    if (xq && XS) {
+        const signed char* xi = xq + (size_t)tt * cols;
+        const float* xs = (const float*)(xq + (size_t)(gridDim.y / xg) * cols) + (size_t)tt * (cols >> 5);
+        for (int i = t; i < NSB * 64; i += BT) ((u32*)sxq)[i] = ((const u32*)xi)[i];
+        for (int i = t; i < NSB * 8; i += BT) ((u32*)(sxq + NSB * 256))[i] = ((const u32*)xs)[i];
+    } else if (!xq) quant_x<false>(x + (size_t)tt * x_stride, cols, sxq, (float*)(sxq + cols));
+    if (!XS) {   // this lane's sub-block of every super-block, and the scales of its groups of 32 columns
+        const signed char* xi; const float* xs;
+        if (xq) { xi = xq + (size_t)tt * cols; xs = (const float*)(xq + (size_t)(gridDim.y / xg) * cols) + (size_t)tt * (cols >> 5); }
+        else { xi = sxq; xs = (const float*)(sxq + cols); }
+#pragma unroll
+        for (int s = 0; s < NSB; s++) { xr[s] = *(const int2*)(xi + s * 256 + lane * 8); xdr[s] = xs[s * 8 + (lane >> 2)]; }
+    }
+    __syncthreads();
+    if (!live) return;
+    const u32 A_LO = 0x002B1908u, A_HI = 0x00D5E7F8u;
+    const u32 gt32 = ms_sh32(ms_grid<REP>() + (lane >> LG) * (TY == 17 ? 512 : 256));
+    const u32 xq32 = ms_sh32(sxq), xs32 = ms_sh32(sxq + NSB * 256);
+    const u32 spos = TY == 17 ? 4 * (l >> 1) : 7 * l;
+    const u32 qa = TY == 17 ? 2 * lane : 8 * (lane >> 2) + 2 * l, aa = 4 * (lane >> 2);
+    uint4* const buf = (uint4*)sm + warp * W16;
+    for (int j = 0; j < mj; j++) {
+        put(pf);
+        __syncwarp();
+        const int r0 = (b + nx * (warp + WPB * j)) * RW;
+        const u32 b32 = ms_sh32(buf);
+#pragma unroll
+        for (int g = 0; g < RW; g += GRP) {
+            float acc[GRP];
+#pragma unroll
+            for (int r = 0; r < GRP; r++) acc[r] = 0.0f;
+            {
+                u32 q[GRP][NSB], dh[GRP][NSB], sa[GRP][NSB], t1[GRP][NSB], t4[GRP][NSB];
+#pragma unroll
+                for (int r = 0; r < GRP; r++) {
+                    const u32 rq = b32 + (g + r) * RB + qa, rd = b32 + (g + r) * RB, rs = b32 + (g + r) * RB + (lane >> 2), ra = b32 + (g + r) * RB + aa;
+#pragma unroll
+                    for (int s = 0; s < NSB; s++) {
+                        u16 a_, b_, c_, d_; const u32 o = SBB * s;
+                        if (TY == 17) { MS_LDS16(a_, rq, o + 2); MS_LDS16(b_, rd, o); MS_LDS8(c_, rs, o + 66); q[r][s] = a_; dh[r][s] = b_; sa[r][s] = c_; }
+                        else { MS_LDS16(a_, rq, o + 2); MS_LDS16(b_, ra, o + 66); MS_LDS16(c_, ra, o + 68); MS_LDS16(d_, rd, o); q[r][s] = a_; dh[r][s] = d_; sa[r][s] = b_ | (c_ << 16); }
+                    }
+                }
+#pragma unroll
+                u32 T = 0, U = 0;   // the bars
+                if (FB)
+#pragma unroll
+                    for (int r = 0; r < GRP; r++)
+#pragma unroll
+                        for (int s = 0; s < NSB; s++) T ^= q[r][s];
+                const u32 T9 = T << (TY == 17 ? 9 : 8);
+                for (int r = 0; r < GRP; r++)
+#pragma unroll
+                    for (int s = 0; s < NSB; s++) {
+                        const u32 qi = FB ? ((q[r][s] + T9) & (TY == 17 ? 511u : 255u)) : (q[r][s] & (TY == 17 ? 511u : 255u));   // q & 511, written so that it waits for every field read
+                        if (TY == 17) t1[r][s] = ms_lds32(gt32 + (qi << 2));
+                        else { t1[r][s] = ms_lds32(gt32 + (qi << 2)); t4[r][s] = ms_lds32(gt32 + ((q[r][s] >> 8) << 2)); }
+                    }
+                if (FB && TY == 17)
+#pragma unroll
+                    for (int r = 0; r < GRP; r++)
+#pragma unroll
+                        for (int s = 0; s < NSB; s++) U ^= t1[r][s];
+                const u32 U16 = U << 16;   // PRMT reads the low 16 selector bits only: the dots wait for every lookup
+#pragma unroll
+                for (int r = 0; r < GRP; r++)
+#pragma unroll
+                    for (int s = 0; s < NSB; s++) {
+                        int lo, hi; u32 nlo, nhi; float d;
+                        if (TY == 17) {
+                            const u32 e_ = q[r][s] >> 9;   // seven sign bits, weight 7's is their parity
+                            nlo = ms_msk4(e_); nhi = ms_msk4(e_ >> 4) | ((__popc(e_) & 1u) << 24);
+                            lo = (int)((__byte_perm(A_LO, 0u, (t1[r][s] & 0x7777u) + U16) ^ (nlo * 255u)) + nlo);
+                            hi = (int)((__byte_perm(A_LO, 0u, ((t1[r][s] >> 16) & 0x7777u) + U16) ^ (nhi * 255u)) + nhi);
+                            d = h2f((u16)dh[r][s]) * fmaf((float)ms_bfe(sa[r][s], spos, 4u), 0.25f, 0.125f);
+                        } else {
+                            const u32 e_ = ms_bfe(sa[r][s], spos, 7u);
+                            nlo = ms_msk4(e_); nhi = ms_msk4(e_ >> 4) | ((__popc(e_) & 1u) << 24);
+                            lo = (int)((t1[r][s] ^ (nlo * 255u)) + nlo); hi = (int)((t4[r][s] ^ (nhi * 255u)) + nhi);
+                            d = h2f((u16)dh[r][s]) * fmaf((float)ms_bfe(sa[r][s], 28u, 4u), 0.5f, 0.25f);
+                        }
+                        int2 xv; float xdr_;
+                        if constexpr (XS) { ms_lds64((u32*)&xv.x, (u32*)&xv.y, xq32 + s * 256 + lane * 8); xdr_ = __uint_as_float(ms_lds32(xs32 + 4 * (s * 8 + (lane >> 2)))); }
+                        else { xv = xr[s]; xdr_ = xdr[s]; }
+                        acc[r] += d * xdr_ * (float)__dp4a(lo, xv.x, __dp4a(hi, xv.y, 0));
+                    }
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1)
+#pragma unroll
+                for (int r = 0; r < GRP; r++) acc[r] += __shfl_xor_sync(0xffffffffu, acc[r], o);
+            if (lane == 0)
+#pragma unroll
+                for (int r = 0; r < GRP; r++) if (r0 + g + r < rows) ym[r0 + g + r] = acc[r];
+        }
+        if (j + 1 < mj) fetch(j + 1, pf);
+    }
+}
+// Same arguments as moe_gemv_<type> (rpw is not read); 256 threads, dynamic shared memory 8 * RW * NSB * SBB + cols * 9 / 8 bytes.
+#define DEF_MOE_GEMV_STAGED(NAME, MINB, ...)                                                                                   \
+    extern "C" __global__ void __launch_bounds__(256, MINB) moe_gemv_s_##NAME(                                                \
+        const u8* w, const int* ids, long long stride, const float* x, int x_stride, int xg, float* y, int rows, int cols,    \
+        int rpw, long long w2, long long y2, const signed char* xq) {                                                          \
+        extern __shared__ __align__(16) u32 s_moe_st[];                                                                          \
+        moe_gemv_staged<__VA_ARGS__>(s_moe_st, w, ids, stride, x, x_stride, xg, y, rows, cols, w2, y2, xq);                           \
+    }
+DEF_MOE_GEMV_STAGED(iq2_xs, 6, 17, 74, 8, 1, 1, 2, true, false)
+DEF_MOE_GEMV_STAGED(iq3_xxs, 4, 18, 98, 2, 4, 4, 4, false, true)
+#endif
 // Quantized types: dynamic shared memory holds x as int8 (cols bytes) then its scales ((cols >> 5) floats).
 // Each block covers (warps per block) * rpw rows (warp w: rows w, w + nw, ...) so small matrices amortize the x
 // quantization; nw = blockDim.x / 32, so STRATA_GEMV_BLOCK (128/256/512) only changes the launch shape.

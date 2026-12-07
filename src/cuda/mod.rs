@@ -1,5 +1,6 @@
 //! CUDA context, NVRTC compile with a cubin disk cache, and launch wrappers for `kernels.cu`.
 //! One stream (plus a side stream for `batch`), event tracking off: buffers are passed to kernels as raw device pointers.
+// Change history: 20261207-0137 Pascal sm_61 (Tesla P40): moe_gemv launches the staged expert GEMV moe_gemv_s_<type> for IQ2_XS (2048 columns) and IQ3_XXS (512 columns): moe_staged_cfg picks it and makes the launch one wave of resident blocks (STRATA_MOE_STAGED=0 turns it off); kernel_names loads the two names on Pascal. 20261207-0404: a warp keeps at most 8 / 12 tiles, so the 16 slots of the MTP verify keep the row-a-warp kernel for IQ2_XS.
 // Change history: 20261206-1254 Pascal sm_61 (Tesla P40): rms_norm takes 128 (256) threads for rows of at most 128 (256) values (the per-head Q/K norms of Qwen3): same bits, an SM holds 16 such rows in flight instead of 4. Qwen3-4B prefill at pp 512 / 4096: 1344.6 / 1056.5 -> 1389.8 / 1083.1 tok/s.
 // Change history: 20261206-1241 Pascal sm_61 (Tesla P40): attn() launches the GQA4 decode kernel (head_dim 128, 4 query heads a KV head, f16 cache) below ATT_GQA_MIN too and skips the one-head kernel there; on a P40 it is the faster kernel at short contexts (25.4 against 13.7 us a layer at 512 positions); Qwen3-4B decode at pp 512 went from 65.9 to 68.5 tok/s.
 // Change history: 20261206-0244 Pascal sm_61 (Tesla P40): attn_prefill_smem_pascal takes the V mode; with the rotated V cache the head_dim 256 tile is 8 keys (the kernel's 4 KB static tro tile did not fit beside 16).
@@ -586,13 +587,13 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
 }
 
 /// The kernel names to load from the cubin: the full list on sm_80+, without the int8 GEMM (`gemmi_*`, `gemmis_*` and
-/// `gemmd_*`, 23 non-float types x 3 fewer names) on a device where that code is not compiled in. Pure so a CPU test can pin
-/// both lists (394 / 325 names).
+/// `gemmd_*`, 23 non-float types x 3 fewer names) on a device where that code is not compiled in, plus the two staged
+/// expert GEMVs that only Pascal compiles. Pure so a CPU test can pin the lists.
 pub(crate) fn kernel_names(sm80: bool) -> Vec<String> {
-    kernel_names_with(sm80, false)
+    kernel_names_with(sm80, false, false)
 }
 
-fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
+fn kernel_names_with(sm80: bool, dp4a: bool, pascal: bool) -> Vec<String> {
     let int8_i = move |&&t: &&GgmlType| (sm80 || dp4a) && !t.float_x();
     let int8_d = move |&&t: &&GgmlType| sm80 && !t.float_x();
     KERNELS.iter().map(|s| s.to_string())
@@ -602,6 +603,7 @@ fn kernel_names_with(sm80: bool, dp4a: bool) -> Vec<String> {
         .chain(QTYPES.iter().filter(int8_d).map(|&t| kname("gemmd", t)))
         .chain([64, 128, 256, 512].iter().flat_map(|h| [format!("attn_decode_{h}"), format!("attn_decode_gqa_{h}")]))
         .chain(["attn_decode_gqa4_128".to_string()])
+        .chain(["iq2_xs", "iq3_xxs"].iter().filter(|_| pascal).map(|t| format!("moe_gemv_s_{t}")))
         .collect()
 }
 
@@ -657,6 +659,27 @@ fn prune_ptx(dir: &std::path::Path, age: std::time::Duration) {
         let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > age);
         if old && p.extension().is_some_and(|x| x == "ptx" || x == "cubin") { let _ = std::fs::remove_file(p); }
     }
+}
+
+/// Pascal's staged expert GEMV (`moe_gemv_s_<type>` in kernels.cu): (blocks a matrix, dynamic shared memory) when the launch
+/// takes it, None when it keeps the row-a-warp kernel. IQ2_XS takes 2048 columns (8 super-blocks a row, 6 blocks of 256
+/// threads an SM), IQ3_XXS 512 columns and a multiple of 4 rows (4 rows a tile, 4 blocks an SM); the weights, their pair
+/// offset and `xq` are 16 / 8-byte aligned. gx makes gx * k * pair one wave: SMs * blocks an SM / (k * pair), at least 1.
+/// A warp works its tiles one after another, so past a number of tiles a warp the row-a-warp kernel, which scales with
+/// its many warps, is the faster one: more than 8 (IQ2_XS) or 12 (IQ3_XXS) tiles a warp keeps it.
+/// P40, Qwen3.6-35B-A3B, 8 experts a launch: gate / up 40.7 -> 37.3 us, down 34.5 -> 27.1 us in the engine.
+pub(crate) fn moe_staged_cfg(pascal: bool, sms: usize, ty: GgmlType, rows: usize, cols: usize, k: usize, w: u64, stride: usize, pair: Option<(i64, i64)>, xq: u64) -> Option<(usize, u32)> {
+    if !pascal || k == 0 { return None; }
+    let (a_sm, tile_rows, tile_bytes, max_tiles) = match (ty, cols) {
+        (GgmlType::IQ2XS, 2048) => (6usize, 1usize, 592usize, 8usize),
+        (GgmlType::IQ3XXS, 512) => (4, 4, 784, 12),
+        _ => return None,
+    };
+    if rows % tile_rows != 0 || w % 16 != 0 || stride % 16 != 0 || pair.is_some_and(|(w2, _)| w2 % 16 != 0) || (xq != 0 && xq % 8 != 0) { return None; }
+    let z = if pair.is_some() { 2 } else { 1 };
+    let gx = (sms * a_sm / (k * z)).max(1);
+    if (rows + tile_rows - 1) / tile_rows > gx * 8 * max_tiles { return None; }   // 8 warps a block
+    Some((gx, (8 * tile_bytes + cols + cols / 8) as u32))
 }
 
 pub fn cfg(grid: (u32, u32), block: u32, smem: u32) -> LaunchConfig {
@@ -749,7 +772,7 @@ impl Gpu {
         // Per family: the largest static usage, dynamic opt-in and carveout seen, logged once after the load.
         let mut smem: BTreeMap<&'static str, (usize, Option<usize>, Option<i32>)> = BTreeMap::new();
         let carveout_mode = carveout_mode();
-        for n in kernel_names_with(i8_gemm, dp4a_gemm) {
+        for n in kernel_names_with(i8_gemm, dp4a_gemm, pascal) {
             let f = module.load_function(&n).with_context(|| format!("kernel {n}"))?;
             let stat = f.shared_size_bytes().with_context(|| format!("static shared memory of {n}"))?.max(0) as usize;
             let need = dyn_shmem_need(&n);
@@ -1024,6 +1047,10 @@ impl Gpu {
     /// Shared memory for x quantized to int8 plus per-32 scales (quantized weight types only).
     fn xq_smem(ty: GgmlType, cols: usize) -> u32 {
         if Self::float_ty(ty) { 0 } else { (cols + cols / 8) as u32 }
+    }
+
+    fn moe_staged(&self, ty: GgmlType, rows: usize, cols: usize, k: usize, w: u64, stride: usize, pair: Option<(i64, i64)>, xq: u64) -> Option<(usize, u32)> {
+        moe_staged_cfg(self.pascal, self.sms, ty, rows, cols, k, w, stride, pair, xq)
     }
 
     fn float_ty(ty: GgmlType) -> bool { ty.float_x() }
@@ -1665,8 +1692,17 @@ impl Backend for Gpu {
     }
 
     fn moe_gemv(&self, ty: GgmlType, rows: usize, cols: usize, w: u64, stride: usize, ids: u64, k: usize, x: u64, x_stride: usize, xg: usize, y: u64, pair: Option<(i64, i64)>, xq: u64) -> anyhow::Result<()> {
-        let (ncols, kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
+        let (ncols, mut kn) = Self::gemv_cols("moe_gemv", ty, cols)?;
         let (mut c, mut rpw) = Self::gemv_cfg(ty, rows, cols, k);
+        // Pascal's staged expert GEMV (kernels.cu, moe_gemv_staged): the launch is one wave of its resident blocks over all
+        // the matrices. `STRATA_MOE_STAGED=0` keeps the row-a-warp kernel.
+        let staged = std::env::var_os("STRATA_MOE_STAGED").is_none_or(|v| v != "0")
+            .then(|| self.moe_staged(ty, rows, cols, k, w, stride, pair, xq)).flatten();
+        if let Some((gx, smem)) = staged {
+            kn = kname("moe_gemv_s", ty);
+            rpw = 0;   // the staged kernel does not read it
+            c = cfg((gx as u32, k as u32), 256, smem);
+        }
         // At least 2 rows per warp: an expert's x quantization (once per block) then covers 2 * warps rows.
         if rpw == 1 && !Self::float_ty(ty) {
             rpw = 2;
@@ -2509,7 +2545,7 @@ mod tests {
 
     #[test]
     fn kernel_names_tu11x_dp4a() {
-        let tu11x = super::kernel_names_with(false, true);
+        let tu11x = super::kernel_names_with(false, true, false);
         assert_eq!(tu11x.len(), 446);
         assert!(tu11x.contains(&"gemmi_q4_k".to_string()));
         assert!(tu11x.contains(&"gemmis_q8_0".to_string()));
@@ -2612,6 +2648,34 @@ mod tests {
         assert_eq!(super::rpw_from(Some("4"), Some("0"), 16), 4);
         assert_eq!(super::rpw_from(Some("0"), Some("65"), 16), 16);
         assert_eq!(super::rpw_from(Some(" 8 "), None, 2), 8);
+    }
+
+    /// Pascal's staged expert GEMV: the two shapes of the 35B-A3B in one wave of resident blocks (a P40 has 30 SMs) while a
+    /// warp gets at most 8 / 12 tiles; more matrices, every other shape, alignment or architecture stay with the row-a-warp kernel.
+    #[test]
+    fn moe_staged_cfg() {
+        use crate::quant::GgmlType::*;
+        let f = |ty, rows, cols, k, w, stride, pair, xq| super::moe_staged_cfg(true, 30, ty, rows, cols, k, w, stride, pair, xq);
+        let gu = |k, pair| f(IQ2XS, 512, 2048, k, 4096, 303104, pair, 0);
+        let guf = |k, xq| f(IQ2XS, 1024, 2048, k, 4096, 606208, None, xq);   // the engine's launch: gate and up fused, 1024 rows
+        assert_eq!(gu(8, Some((303104, 2048))), Some((11, 7040)));   // 176 blocks of 180 slots, 512 tiles on 88 warps
+        assert_eq!(gu(8, None), Some((22, 7040)));
+        assert_eq!(gu(16, Some((303104, 2048))), None, "12.8 tiles a warp: 8 at most");
+        assert_eq!(gu(3, None), Some((60, 7040)));
+        assert_eq!(gu(256, Some((303104, 2048))), None, "512 tiles on 8 warps: 64 a warp");
+        assert_eq!(guf(8, 0), Some((22, 7040)));
+        assert_eq!(guf(16, 8192), None, "the MTP verify launch: 1024 tiles on 88 warps, 11.6 a warp");
+        assert_eq!(f(IQ3XXS, 2048, 512, 8, 4096, 401408, None, 0), Some((15, 6848)));   // 120 blocks
+        assert_eq!(f(IQ3XXS, 2048, 512, 16, 4096, 401408, None, 8192), Some((7, 6848)));   // the MTP verify launch: 512 tiles on 56 warps, 9.1 a warp
+        assert_eq!(f(IQ3XXS, 2048, 512, 24, 4096, 401408, None, 0), None, "512 tiles on 40 warps: more than 12 a warp");
+        for (ty, rows, cols) in [(IQ2XS, 512, 1024), (IQ2XS, 512, 2560), (IQ3XXS, 2048, 1024), (IQ3XXS, 2050, 512), (IQ2S, 512, 2048), (IQ3S, 2048, 512)] {
+            assert_eq!(f(ty, rows, cols, 8, 4096, 303104, None, 0), None, "{ty:?} {rows}x{cols}");
+        }
+        assert_eq!(f(IQ2XS, 512, 2048, 8, 4097, 303104, None, 0), None, "weights not 16-byte aligned");
+        assert_eq!(f(IQ2XS, 512, 2048, 8, 4096, 303104, Some((303100, 2048)), 0), None, "pair offset not 16-byte aligned");
+        assert_eq!(f(IQ2XS, 512, 2048, 8, 4096, 303104, None, 4), None, "xq not 8-byte aligned");
+        assert_eq!(super::moe_staged_cfg(false, 30, IQ2XS, 512, 2048, 8, 4096, 303104, None, 0), None, "not Pascal");
+        assert_eq!(gu(0, None), None, "no matrices");
     }
 
     /// M2-T3, CPU-only: candidate selection is parsed defensively, so a typo measures the shipped build instead of
