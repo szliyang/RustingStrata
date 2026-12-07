@@ -1,4 +1,5 @@
 //! Kernel tests, run on every backend that opens (`common::backends`).
+//! Change history: 20261207-0137 Pascal sm_61 (Tesla P40): moe_gemv_staged_matches_row_kernel, the staged expert GEMV against the row-a-warp kernel bit for bit on the shapes it serves.
 mod common;
 use common::{down, up};
 use rusting_strata::backend::{Backend, ATT_GQA_MIN, ATT_SPLITS, BATCHED, GEMM_BM, GpuTensor, SAME_X};
@@ -143,6 +144,53 @@ fn moe_gemv_selects_experts() {
         assert_eq!(down::<f32>(gpu, &du), down::<f32>(gpu, &dy), "quant_xq up");
         let bits: Vec<u32> = got.iter().map(|v| v.to_bits()).collect();
         match &first { None => first = Some(bits), Some(f) => assert!(*f == bits, "{bk} differs from the first backend") }
+    }
+}
+
+/// Pascal's staged expert GEMV (`moe_gemv_s_<type>`, cuda::moe_staged_cfg) equals the row-a-warp kernel bit for bit on the
+/// shapes it serves: IQ2_XS 512 x 2048 as the gate / up pair and IQ3_XXS 2048 x 512, 8 slots with one skipped, x quantized
+/// per block and once by quant_xq. Elsewhere, or with `STRATA_MOE_STAGED=0`, both runs are the row-a-warp kernel.
+#[test]
+fn moe_gemv_staged_matches_row_kernel() {
+    let Some(p) = common::model_path() else { return };
+    for (bk, gpu) in common::backends() {
+        let gpu = &*gpu;
+        let g = Gguf::open(&p).unwrap();
+        let w = Weights::new(&g).unwrap();
+        for (name, up_name) in [("blk.0.ffn_gate_exps.weight", "blk.0.ffn_up_exps.weight"), ("blk.0.ffn_down_exps.weight", "")] {
+            let Some(info) = g.tensors.get(name) else { continue };
+            let t = w.get(name).unwrap();
+            let n = info.dims[2] as usize;
+            let rows = t.rows / n;
+            if !matches!((t.ty, t.cols), (GgmlType::IQ2XS, 2048) | (GgmlType::IQ3XXS, 512)) { continue; }
+            let dt = gpu.upload(&t).unwrap();
+            let u = (!up_name.is_empty()).then(|| gpu.upload(&w.get(up_name).unwrap()).unwrap());
+            let x = xs(t.cols);
+            let ids = [0i32, -1, 2, 3, 4, 5, 6, 7];
+            let (di, dx) = (up(gpu, &ids), up(gpu, &x));
+            let xqb = gpu.zeros::<u8>(t.cols * 9 / 8).unwrap();
+            gpu.quant_xq(dx.addr(), 0, t.cols, 1, xqb.addr()).unwrap();
+            let run = |quantized: bool| {
+                let (x, xg, xq) = if quantized { (0, 8, xqb.addr()) } else { (dx.addr(), 1, 0) };   // one vector for the 8 slots either way
+                let (yg, yu) = (gpu.zeros::<f32>(8 * rows).unwrap(), gpu.zeros::<f32>(8 * rows).unwrap());
+                let pair = u.as_ref().map(|u| (u.ptr as i64 - dt.ptr as i64, yu.addr() as i64 - yg.addr() as i64));
+                gpu.moe_gemv(t.ty, rows, t.cols, dt.ptr, dt.bytes() / n, di.addr(), 8, x, 0, xg, yg.addr(), pair, xq).unwrap();
+                let mut v: Vec<u32> = down::<f32>(gpu, &yg).iter().map(|f| f.to_bits()).collect();
+                if pair.is_some() { v.extend(down::<f32>(gpu, &yu).iter().map(|f| f.to_bits())); }
+                v
+            };
+            unsafe { std::env::remove_var("STRATA_MOE_STAGED") };
+            let (a, aq) = (run(false), run(true));
+            unsafe { std::env::set_var("STRATA_MOE_STAGED", "0") };
+            let (b, bq) = (run(false), run(true));
+            unsafe { std::env::remove_var("STRATA_MOE_STAGED") };
+            assert!(a[rows..2 * rows].iter().all(|&v| v == 0), "{bk} {name}: the skipped slot is written");
+            assert_eq!(a, b, "{bk} {name}: staged kernel against the row-a-warp kernel, x quantized per block");
+            assert_eq!(aq, bq, "{bk} {name}: staged kernel against the row-a-warp kernel, quant_xq");
+            assert_eq!(aq, a, "{bk} {name}: quant_xq against per-block quantization");
+            eprintln!("op moe_gemv staged {bk} [8 slots, one skipped, {}x{} {}{}]: {} values equal the row-a-warp kernel",
+                      rows, t.cols, t.ty.name(), if u.is_some() { " pair" } else { "" }, a.len());
+        }
     }
 }
 
