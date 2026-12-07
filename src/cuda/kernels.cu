@@ -1,5 +1,6 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
+// Change history: 20261207-2050 Pascal sm_61 (Tesla P40): merged upstream v1.6.1: ATT_RUN_CP keeps upstream's !STRATA_HIP beside ATT_SP_GQA; the source reads STRATA_HIP in an expression now, so a standalone compile needs it defined (src/cuda/mod.rs writes 0 for CUDA).
 // Change history: 20261207-0137 Pascal sm_61 (Tesla P40): moe_gemv_s_iq2_xs and moe_gemv_s_iq3_xxs, the MoE expert GEMV of IQ2_XS (2048 columns) and IQ3_XXS (512 columns) with the rows staged in shared memory through 16-byte loads (35B-A3B, 8 experts a launch: 36.0 -> 30.6 us and 30.6 -> 18.7 us); the Rust launch picks them (mod.rs: moe_staged_cfg), the row-a-warp kernels are unchanged.
 // Change history: 20261206-0244 Pascal sm_61 (Tesla P40): with the rotated V cache (V_MODE >= 4) the head_dim 256 prefill tile keeps 8 keys (FA_BK_FOR): the kernel's 4 KB static tro tile left no room for 16 in 48 KB, and the launch failed.
 // Change history: 20261206-1241 Pascal sm_61 (Tesla P40): attn_decode_t (GQA entry) and attn_merge keep 64 positions a working split, at least 4, on Pascal: the GQA4 kernel of Qwen3-4B now also serves the contexts below ATT_GQA_MIN (the Rust launch), where 32 splits of a few positions each cost twice the time (13.7 against 27.6 us a layer at 512 positions); Qwen3-4B decode at pp 512 in the engine went from 65.9 to 68.5 tok/s.
@@ -1560,6 +1561,12 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
         u32 sc1 = __shfl_sync(0xffffffff, b1, 8 * t + 4 + tp);  // B[2tp+8][2t+1], B[2tp+9][2t+1]
         // The four k values 2tp, 2tp+1, 2tp+8, 2tp+9 of A (row g in ar, row g+8 in ar8) and of B (column 2t in
         // bc, column 2t+1 in bc1), low half first.
+#if STRATA_HIP && MMA_AMD == 1 && __has_builtin(__builtin_amdgcn_fdot2)
+        c[0] = strata_hip::fdot2(sa0, sb0, c[0]); c[0] = strata_hip::fdot2(sa2, sb1, c[0]);
+        c[1] = strata_hip::fdot2(sa0, sc0, c[1]); c[1] = strata_hip::fdot2(sa2, sc1, c[1]);
+        c[2] = strata_hip::fdot2(sa1, sb0, c[2]); c[2] = strata_hip::fdot2(sa3, sb1, c[2]);
+        c[3] = strata_hip::fdot2(sa1, sc0, c[3]); c[3] = strata_hip::fdot2(sa3, sc1, c[3]);
+#else
         float ar[4] = {h2f((u16)sa0), h2f((u16)(sa0 >> 16)), h2f((u16)sa2), h2f((u16)(sa2 >> 16))};
         float ar8[4] = {h2f((u16)sa1), h2f((u16)(sa1 >> 16)), h2f((u16)sa3), h2f((u16)(sa3 >> 16))};
         float bc[4] = {h2f((u16)sb0), h2f((u16)(sb0 >> 16)), h2f((u16)sb1), h2f((u16)(sb1 >> 16))};
@@ -1571,6 +1578,7 @@ __device__ __forceinline__ void mma16816(float* c, u32 a0, u32 a1, u32 a2, u32 a
             c[2] = fmaf(ar8[i], bc[i], c[2]);
             c[3] = fmaf(ar8[i], bc1[i], c[3]);
         }
+#endif
     }
 #endif
 #else
@@ -1854,6 +1862,9 @@ __device__ __forceinline__ void gemm_q(const GemmTile* tiles, const u8* wd, int 
 #ifndef GEMM_BM
 #define GEMM_BM 128
 #endif
+#ifndef MMA_AMD
+#define MMA_AMD 0
+#endif
 #ifndef GEMM_BK
 #define GEMM_BK 64
 #endif
@@ -2029,14 +2040,34 @@ template <int N> __device__ __forceinline__ void cp_async_wait() {
 }
 #endif
 
-// sm_80+ int8 tensor-core path, and TU116/TU117 (MMA_FMA) native __dp4a path.
+// sm_80+ int8 tensor-core path, and TU116/TU117 (MMA_FMA) native __dp4a path, and RDNA3/4 (gfx11/gfx12) int8 WMMA.
 // SM: as in gemm_q (gemmis_*, the tiles of at most 32 positions, 16 x 16 outputs per warp).
-#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || MMA_FMA
+// HIP has neither mma.sync nor CUDA's int8 tensor cores: it takes the __dp4a body or, where compat.h has the 8-bit
+// WMMA intrinsic, the GEMMI_WMMA body. Both keep the selection inside this family: a global MMA_FMA define would
+// also flip the f16 prefill attention's CUDA-core branch, whose guards exclude STRATA_HIP but whose comment then lies
+// about why.
+#if STRATA_HIP
+#define GEMMI_DP4A 1
+#else
+#define GEMMI_DP4A MMA_FMA
+#endif
+// The 8-bit WMMA (compat.h): ~3 cycles a 16x16x16 tile against the f16 form's 16, but it accumulates int32, so a
+// weight scale needs its own fold. It runs where the card has the intrinsic and STRATA_HIP_WMMA is on.
+#if STRATA_HIP && STRATA_WMMA && GEMM_WMMA
+#define GEMMI_WMMA 1
+#else
+#define GEMMI_WMMA 0
+#endif
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800 || GEMMI_DP4A
 template <int T, int SBB, int BM, bool SM>
 __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
-    constexpr int P = 80, XM = SM ? 32 : BM;  // smem pitch in bytes: 64 int8 + padding (conflict-free fragments, 16-byte aligned rows)
-#if MMA_FMA
+    // smem pitch in bytes: 64 int8 + 16 of padding, which keeps rows 16-byte aligned for the vector copies. The
+    // pitch is not bank-conflict free (80 / 4 = 20 words, period 8, so rows r and r + 8 collide); a 72-byte pitch
+    // would separate all sixteen rows, but this body is fold-bound rather than fragment-read-bound, and the CUDA
+    // tensor-core branch shares the layout.
+    constexpr int P = 80, XM = SM ? 32 : BM;
+#if GEMMI_DP4A || GEMMI_WMMA
     constexpr int NB = 1;
 #else
     constexpr int NB = 2;
@@ -2054,7 +2085,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     bool xok = xr_ < tl.cnt;
     const u8* xp = x + (size_t)(xok ? (xrow ? xrow[tl.m0 + xr_] : tl.m0 + xr_) : 0) * Q8_ROW(cols);
     auto ldx = [&](int kb) {
-#if MMA_FMA
+#if GEMMI_DP4A || GEMMI_WMMA
         int b = 0;
 #else
         int b = kb & 1;
@@ -2071,6 +2102,13 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     const u8* wp = n0 + wr_ < rows ? tl.w + (size_t)(n0 + wr_) * ROWB(cols, SBB) : nullptr;
     const bool v16 = ((size_t)tl.w & 15) == 0 && ROWB(cols, SBB) % 16 == 0;  // QI::get2's 16-byte loads
     float acc[2][4][4] = {};
+#if GEMMI_WMMA
+    // The WMMA path's own f32 accumulator, a float2 per slot as the 8-bit intrinsic's output: accw[t * NTW + nt][i]
+    // is position STRATA_WMMA_ROW(lane, i) of tile t, weight row wn + nt * 16 + (lane & 15) — the layout the tail of
+    // this function stores. It is separate from `acc` because a sum of int32 (the WMMA's D) is folded here with the
+    // activation and weight scales, while `acc` keeps the dp4a and tensor-core paths' per-lane shape untouched.
+    float accw[4][8] = {};
+#endif
     const int nk = n64;
     // W step kb is decoded into registers during step kb - 1's mma and stored after it.
     int lo0, hi0, lo1, hi1; float wd0, wm0;
@@ -2095,19 +2133,21 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
     ldw(0);
     stw();
     for (int kb = 0; kb < nk; kb++) {
-#if !MMA_FMA
+#if !GEMMI_DP4A && !GEMMI_WMMA
         if (kb + 1 < nk) ldx(kb + 1);
         if (kb + 1 < nk) cp_async_wait<1>(); else cp_async_wait<0>();
 #endif
         __syncthreads();
         if (kb + 1 < nk) ldw(kb + 1);
-#if MMA_FMA
+#if GEMMI_DP4A || GEMMI_WMMA
         const int b = 0;
 #else
         const int b = kb & 1;
 #endif
         constexpr int KS = scale32<T>() ? 32 : 16;  // depth of one mma (one weight scale)
         constexpr int MT = SM ? 1 : 2, NT8 = SM ? 2 : 4;
+        // The three bodies below fold the same int32 sums into acc[mt][nt][i]; GEMMI_WMMA writes the 8-bit WMMA's
+        // slots directly (i2f_small) and leaves the per-i scale to the store, since a lane's 8 slots share one X row.
         // X scales and sums of the step for this thread's rows (g, g + 8 of each mt), one vector load each.
         float2 xdv[2][2]; float4 xsv[2][2];
         #pragma unroll
@@ -2118,7 +2158,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
                 xdv[mt][i] = *(const float2*)xd[b][r];
                 if (QI<T>::MIN) xsv[mt][i] = *(const float4*)xsum[b][r];
             }
-#if MMA_FMA
+#if GEMMI_DP4A && !GEMMI_WMMA
         #pragma unroll
         for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
             float da[2][2], sa[2][2], dbv[4][2], mb[4][2];
@@ -2181,6 +2221,70 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         }
         __syncthreads();
         if (kb + 1 < nk) { ldx(kb + 1); stw(); }
+#elif GEMMI_WMMA
+        // One int8 WMMA per 16 columns, its int32 sum folded into the f32 accumulator with this position's activation
+        // scale and the 16-group's weight scale d (and min m). A lane's 8 slots are 8 positions of one weight row:
+        // accw[mt * NTW + nt][i] is position STRATA_WMMA_ROW(lane, i) of tile mt, weight row wn + nt * 16 + (lane & 15).
+        constexpr int NTW = SM ? 1 : 2;
+        const int l16 = lane & 15, w0 = STRATA_WMMA_K0(lane);
+        #pragma unroll
+        for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
+            strata_hip::strata_i8 sum[2][NTW];
+            #pragma unroll
+            for (int s = 0; s < KS / 16; s++) {
+                const int kk = h * KS + s * 16;
+                #pragma unroll
+                for (int mt = 0; mt < MT; mt++)
+                    #pragma unroll
+                    for (int nt = 0; nt < NTW; nt++) {
+                        strata_hip::strata_ik a = strata_hip::strata_ld_wmma_i8(&xq[0][(wm + mt * 16 + l16) * P + kk + w0]);
+                        strata_hip::strata_ik bw = strata_hip::strata_ld_wmma_i8(&wq[(wn + nt * 16 + l16) * P + kk + w0]);
+                        // A 32-column weight scale chains its two 16-column steps in int32: exact (32 * 127^2 < 2^22)
+                        // and one fold instead of two. A 16-column scale folds inside the s step instead.
+                        sum[mt][nt] = strata_hip::strata_wmma_i8(a, bw, s == 0 ? strata_hip::strata_i8_zero() : sum[mt][nt]);
+                    }
+                if constexpr (KS == 16) {
+                    #pragma unroll
+                    for (int mt = 0; mt < MT; mt++)
+                        #pragma unroll
+                        for (int nt = 0; nt < NTW; nt++) {
+                            const float2 dm = *(const float2*)&wdm[h][wn + nt * 16 + l16];
+                            #pragma unroll
+                            for (int i = 0; i < 8; i++) {
+                                const int r = wm + mt * 16 + STRATA_WMMA_ROW(lane, i);
+                                const float2 xs = *(const float2*)&xd[0][r];
+                                float f = (float)sum[mt][nt][i] * ((kk % 64 >= 32 ? xs.y : xs.x) * dm.x);
+                                if (QI<T>::MIN) f -= ((const float*)&xsum[0][r])[h] * dm.y;
+                                accw[mt * NTW + nt][i] += f;
+                            }
+                        }
+                }
+            }
+            if constexpr (KS == 32) {
+                // The group's scale is one pair (wdm[h] for both halves: QI<T>::get indexes d/m by e / 32) and the
+                // min term needs the two per-16 X sums of the 32 columns, side by side.
+                #pragma unroll
+                for (int mt = 0; mt < MT; mt++)
+                    #pragma unroll
+                    for (int nt = 0; nt < NTW; nt++) {
+                        // wdm is indexed by 16 columns, the scale is one per 32: entry 2h holds both halves' d and m.
+                        const float2 dm = *(const float2*)&wdm[2 * h][wn + nt * 16 + l16];
+                        #pragma unroll
+                        for (int i = 0; i < 8; i++) {
+                            const int r = wm + mt * 16 + STRATA_WMMA_ROW(lane, i);
+                            const float2 xs = *(const float2*)&xd[0][r];
+                            float f = (float)sum[mt][nt][i] * ((h & 1 ? xs.y : xs.x) * dm.x);
+                            if (QI<T>::MIN) {
+                                const float* xsv = (const float*)&xsum[0][r];
+                                f -= (xsv[2 * h] + xsv[2 * h + 1]) * dm.y;
+                            }
+                            accw[mt * NTW + nt][i] += f;
+                        }
+                    }
+            }
+        }
+        __syncthreads();
+        if (kb + 1 < nk) { ldx(kb + 1); stw(); }
 #else
         #pragma unroll
         for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
@@ -2227,6 +2331,30 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
         if (kb + 1 < nk) stw();
 #endif
     }
+#if GEMMI_WMMA
+    // [mt][nt] slot i is weight row n0 + wn + nt * 16 + (lane & 15) of position wm + mt * 16 +
+    // STRATA_WMMA_ROW(lane, i); the two differently-shaped tiles (SM's 32 x 32, the big one's 64 x 64) fall out of
+    // (NTW, MT) alone.
+    {
+        constexpr int NTW = SM ? 1 : 2, MTT = SM ? 1 : 2;
+        const int l16 = lane & 15;
+        #pragma unroll
+        for (int mt = 0; mt < MTT; mt++)
+            #pragma unroll
+            for (int nt = 0; nt < NTW; nt++) {
+                int n = n0 + wn + nt * 16 + l16;
+                if (n >= rows) continue;
+                #pragma unroll
+                for (int i = 0; i < 8; i++) {
+                    int r = wm + mt * 16 + STRATA_WMMA_ROW(lane, i);
+                    if (r >= tl.cnt) continue;
+                    float* yr = y + (size_t)(tl.m0 + r) * y_stride;
+                    float v = (float)accw[mt * NTW + nt][i] * sc;
+                    yr[n] = act == 0 ? v : act == 1 ? silu(yr[n]) * v : yr[n] + v;
+                }
+            }
+    }
+#else
     #pragma unroll
     for (int mt = 0; mt < (SM ? 1 : 2); mt++)
         #pragma unroll
@@ -2243,6 +2371,7 @@ __device__ __forceinline__ void gemmi_q(const GemmTile* tiles, const u8* wd, int
                     yr[n + e] = act == 0 ? v : act == 1 ? silu(yr[n + e]) * v : yr[n + e] + v;
                 }
             }
+#endif
 }
 
 // gemmi_q in steps of S (64-deep K steps per barrier), taken only by gemmis_q6_k on sm_80+. Its loop shape makes ptxas
@@ -2254,7 +2383,7 @@ template <int T, int SBB, int BM, bool SM, int S = 1>
 __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, int nd, const u8* __restrict__ x,
                                         const int* xrow, float* y, int y_stride, int rows, int n64, int act, float sc) {
     constexpr int P = 64 * S + 16, XM = SM ? 32 : BM;  // smem pitch in bytes: S * 64 int8 + padding (conflict-free fragments, 16-byte aligned rows)
-#if MMA_FMA
+#if GEMMI_DP4A
     constexpr int NB = 1;
     static_assert(S == 1, "the dp4a path steps 64 deep");
 #else
@@ -2275,7 +2404,7 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
     bool xok = xr_ < tl.cnt;
     const u8* xp = x + (size_t)(xok ? (xrow ? xrow[tl.m0 + xr_] : tl.m0 + xr_) : 0) * Q8_ROW(cols);
     auto ldx = [&](int kb) {
-#if MMA_FMA
+#if GEMMI_DP4A
         int b = 0;
 #else
         int b = (kb / S) & 1;
@@ -2325,13 +2454,13 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
     ldw(0);
     stw();
     for (int kb = 0; kb < nk; kb += S) {
-#if !MMA_FMA
+#if !GEMMI_DP4A
         if (kb + S < nk) ldx(kb + S);
         if (kb + S < nk) cp_async_wait<1>(); else cp_async_wait<0>();
 #endif
         __syncthreads();
         if (kb + S < nk) ldw(kb + S);
-#if MMA_FMA
+#if GEMMI_DP4A
         const int b = 0;
 #else
         const int b = (kb / S) & 1;
@@ -2350,7 +2479,7 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
                 xdv[mt][i] = *(const float2*)&xd[b][r][2 * s];
                 if (QI<T>::MIN) xsv[mt][i] = *(const float4*)&xsum[b][r][4 * s];
             }
-#if MMA_FMA
+#if GEMMI_DP4A
         #pragma unroll
         for (int h = 0; h < 64 / KS; h++) if (wm < tl.cnt) {
             float da[2][2], sa[2][2], dbv[4][2], mb[4][2];
@@ -2457,7 +2586,7 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
 #endif
         }
         __syncthreads();
-#if MMA_FMA
+#if GEMMI_DP4A
         if (kb + 1 < nk) { ldx(kb + 1); stw(); }
 #else
         if (kb + S < nk) stw();
@@ -2481,8 +2610,10 @@ __device__ __forceinline__ void gemmi_qs(const GemmTile* tiles, const u8* wd, in
             }
 }
 
-#if MMA_FMA
+#if GEMMI_DP4A
 #define GEMMIS_S 0
+#elif GEMMI_WMMA
+#define GEMMIS_S 0  // gemmi_qs has no int8 WMMA body yet
 #else
 #define GEMMIS_S 1  // gemmis_q6_k takes gemmi_qs (not measured on the dp4a path)
 #endif
@@ -6133,7 +6264,9 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
 #define ATT_TOK int t = blockIdx.x % nt; q += (size_t)t * nh * hd; part += (size_t)t * pz; step += 2 * t; if (sel) sel += (size_t)t * sst; \
                 if (kvt) { kc = (const u16*)kvt[2 * t]; vc = (const u16*)kvt[2 * t + 1]; }
 #define ATT_RUN(G) attn_decode_t<PER, G>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
-#define ATT_RUN_CP(G) attn_decode_t<PER, G, (K_MODE == 0 && V_MODE == 0) && (PER == 4 || (PER == 8 && __CUDA_ARCH__ >= 800)) ATT_SP_GQA>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
+// The HIP launcher has no cp.async staging and asks for no K/V shared chunks (src/hip/mod.rs), so the HIP build must
+// not instantiate them: a CP kernel would write past the end of that block's shared memory.
+#define ATT_RUN_CP(G) attn_decode_t<PER, G, !STRATA_HIP && (K_MODE == 0 && V_MODE == 0) && (PER == 4 || (PER == 8 && __CUDA_ARCH__ >= 800)) ATT_SP_GQA>(q, kc, vc, part, step, sel, nh, nkv, scale, blockIdx.x / nt, win)
 #define DEF_ATT(HD)                                                                                          \
     extern "C" __global__ void attn_decode_##HD(ATT_ARGS) {                                                  \
         constexpr int PER = HD / 32; ATT_TOK                                                                 \
@@ -6410,6 +6543,208 @@ extern "C" __global__ void moe_combine_seq(float* x, const float* ye, const floa
     x[i] += y;
 }
 
+extern "C" __global__ void kv_to_h(const u16* kc, const u16* vc, u16* k16, u16* v16, int rows, int n, int hd) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * n / 8) return;
+    size_t off = (size_t)(i / (hd / 8)) * hd + (i % (hd / 8)) * 8;
+    unsigned o[4];
+    ldkv<K_MODE, 8>(kc, off, hd, o);
+    *(uint4*)(k16 + off) = *(uint4*)o;
+    ldkv<V_MODE, 8>(vc, off, hd, o);
+    *(uint4*)(v16 + off) = *(uint4*)o;
+}
+
+extern "C" __global__ void q_to_h(const float* q, u16* out, int n, float scale) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    float4 v = *(const float4*)(q + i);
+    *(uint2*)(out + i) = make_uint2(h2pack(v.x * scale, v.y * scale), h2pack(v.z * scale, v.w * scale));
+}
+
+#if STRATA_HIP
+__device__ __forceinline__ float att_exp(float x) {
+    float y = x * 1.442695041f, r;
+    asm volatile("v_exp_f32 %0, %1" : "=v"(r) : "0"(y));
+    return r;
+}
+#define ATT_EXP(x) att_exp(x)
+#else
+#define ATT_EXP(x) __expf(x)
+#endif
+
+template <bool MASKED>
+__device__ __forceinline__ void att_softmax_wave(u16* row, float* inv, int n, int L, const unsigned* mr) {
+    const int lane = threadIdx.x & 31, nv = L >> 3;
+    auto bits = [&](int k) { return mr[k >> 7] >> ((k >> 2) & 31); };
+    float m = -3.402823466e38f;
+    for (int v = lane; v < nv; v += 32) {
+        int k = v << 3;
+        unsigned w = 3u;
+        if constexpr (MASKED) {
+            w = bits(k);
+            if (!(w & 3u)) continue;
+        }
+        uint4 x = *(const uint4*)(row + k);
+        float f[8] = {h2f((u16)x.x), h2f((u16)(x.x >> 16)), h2f((u16)x.y), h2f((u16)(x.y >> 16)),
+                      h2f((u16)x.z), h2f((u16)(x.z >> 16)), h2f((u16)x.w), h2f((u16)(x.w >> 16))};
+        if (k + 8 <= n) {
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                if (w >> (j >> 2) & 1u) m = fmaxf(m, f[j]);
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; j++)
+                if (k + j < n && (w >> (j >> 2) & 1u)) m = fmaxf(m, f[j]);
+        }
+    }
+    for (int k = (nv << 3) + lane; k < n; k += 32)
+        if (!MASKED || (bits(k) & 1u)) m = fmaxf(m, h2f(row[k]));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+    float sum = 0.f;
+    for (int v = lane; v < nv; v += 32) {
+        int k = v << 3;
+        unsigned w = 3u;
+        if constexpr (MASKED) {
+            w = bits(k);
+            if (!(w & 3u)) { *(uint4*)(row + k) = make_uint4(0u, 0u, 0u, 0u); continue; }
+        }
+        uint4 x = *(const uint4*)(row + k);
+        float f[8] = {h2f((u16)x.x), h2f((u16)(x.x >> 16)), h2f((u16)x.y), h2f((u16)(x.y >> 16)),
+                      h2f((u16)x.z), h2f((u16)(x.z >> 16)), h2f((u16)x.w), h2f((u16)(x.w >> 16))};
+        unsigned p[4] = {};
+        if (k + 8 <= n) {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                float e = (w >> (j >> 2) & 1u) ? ATT_EXP(f[j] - m) : 0.f;
+                sum += e;
+                p[j >> 1] |= (unsigned)f2h(e) << (16 * (j & 1));
+            }
+        } else {
+#pragma unroll
+            for (int j = 0; j < 8; j++) {
+                float e = k + j < n && (w >> (j >> 2) & 1u) ? ATT_EXP(f[j] - m) : 0.f;
+                sum += e;
+                p[j >> 1] |= (unsigned)f2h(e) << (16 * (j & 1));
+            }
+        }
+        *(uint4*)(row + k) = make_uint4(p[0], p[1], p[2], p[3]);
+    }
+    for (int k = (nv << 3) + lane; k < n; k += 32) {
+        float e = !MASKED || (bits(k) & 1u) ? ATT_EXP(h2f(row[k]) - m) : 0.f;
+        sum += e;
+        row[k] = f2h(e);
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) *inv = sum > 0.f ? 1.f / sum : 0.f;
+}
+
+extern "C" __global__ void att_softmax(u16* s, float* inv, int qb, int L, int pos, int q0, int nh, int rows,
+                                       const unsigned* qm, int mw) {
+    int r = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (r >= rows) return;
+    int i = r / nh, n = pos + q0 + i + 1;
+    u16* row = s + (size_t)(r % nh) * qb * L + (size_t)i * L;
+    if (qm) att_softmax_wave<true>(row, inv + r, n, L, qm + (size_t)(q0 + i) * mw);
+    else att_softmax_wave<false>(row, inv + r, n, L, 0);
+}
+
+extern "C" __global__ void att_scale(float* out, const float* inv, const float* qg, int nh, int hd, int n) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    float4 v = *(float4*)(out + i);
+    float s = inv[i / hd];
+    if (qg) {
+        const float* g = qg + (size_t)(i / (nh * hd)) * nh * 2 * hd + (size_t)((i / hd) % nh) * 2 * hd + hd + i % hd;
+        v.x *= s * sigmoid(g[0]); v.y *= s * sigmoid(g[1]); v.z *= s * sigmoid(g[2]); v.w *= s * sigmoid(g[3]);
+    } else {
+        v.x *= s; v.y *= s; v.z *= s; v.w *= s;
+    }
+    *(float4*)(out + i) = v;
+}
+
+extern "C" __global__ void blas_scatter(const u16* c, const u64* m0, const u64* cnt, int P, int rows, float* y,
+                                        int y_stride, int act, int n) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    int d = i % rows, r = (i / rows) % P, e = i / (P * rows);
+    if ((u64)r >= cnt[e]) return;
+    uint2 a = *(const uint2*)(c + i);
+    float4 v = make_float4(h2f((u16)a.x), h2f((u16)(a.x >> 16)), h2f((u16)a.y), h2f((u16)(a.y >> 16)));
+    float* yr = y + (size_t)((int)m0[e] + r) * y_stride + d;
+    yr[0] = act == 0 ? v.x : act == 1 ? silu(yr[0]) * v.x : yr[0] + v.x;
+    yr[1] = act == 0 ? v.y : act == 1 ? silu(yr[1]) * v.y : yr[1] + v.y;
+    yr[2] = act == 0 ? v.z : act == 1 ? silu(yr[2]) * v.z : yr[2] + v.z;
+    yr[3] = act == 0 ? v.w : act == 1 ? silu(yr[3]) * v.w : yr[3] + v.w;
+}
+
+#define DEF_DEQUANT_H(T, NAME, SBB)                                                                               \
+    extern "C" __global__ void dequant_h_##NAME(const u8* w, u16* out, int cols, float sc) {                   \
+        const u8* r = w + blockIdx.x * ROWB(cols, SBB);                                                           \
+        for (int s = threadIdx.x; s < cols / 8; s += blockDim.x) {                                                \
+            float v[8];                                                                                           \
+            deq8<T>(r + (size_t)(s >> 5) * SBB, s & 31, v);                                                       \
+            u16* dst = out + (size_t)blockIdx.x * cols + s * 8;                                                \
+            for (int i = 0; i < 8; i++) dst[i] = f2h(v[i] * sc);                                         \
+        }                                                                                                         \
+    }                                                                                                             \
+                                              \
+    extern "C" __global__ void dequant_hg_##NAME(const u64* ws, u16* out, int rows, int cols, float sc) {      \
+        const u8* r = (const u8*)ws[blockIdx.x / rows] + (size_t)(blockIdx.x % rows) * ROWB(cols, SBB);            \
+        u16* o = out + (size_t)blockIdx.x * cols;                                                               \
+        for (int s = threadIdx.x; s < cols / 8; s += blockDim.x) {                                                 \
+            float v[8];                                                                                           \
+            deq8<T>(r + (size_t)(s >> 5) * SBB, s & 31, v);                                                        \
+            for (int i = 0; i < 8; i++) o[s * 8 + i] = f2h(v[i] * sc);                                     \
+        }                                                                                                         \
+    }
+QTYPES(DEF_DEQUANT_H)
+
+extern "C" __global__ void x_gather_h(const float* x, int x_stride, const int* xrow, int m0, int cnt, int cols,
+                                      u16* out) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cnt * cols) return;
+    int r = i / cols, c = i % cols;
+    int row = xrow ? xrow[m0 + r] : m0 + r;
+    out[(size_t)r * cols + c] = f2h(x[(size_t)row * x_stride + c]);
+}
+
+extern "C" __global__ void x_gather_hg(const float* x, int x_stride, const int* xrow, const u64* m0, const u64* cnt,
+                                       int P, int cols, int n, u16* out) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    int c = i % cols, r = (i / cols) % P, e = i / (P * cols);
+    uint2 z = make_uint2(0u, 0u);
+    if ((u64)r < cnt[e]) {
+        int row = xrow ? xrow[(int)m0[e] + r] : (int)m0[e] + r;
+        float4 v = *(const float4*)(x + (size_t)row * x_stride + c);
+        z = make_uint2((u32)f2h(v.x) | ((u32)f2h(v.y) << 16), (u32)f2h(v.z) | ((u32)f2h(v.w) << 16));
+    }
+    *(uint2*)(out + i) = z;
+}
+
+extern "C" __global__ void x_to_h(const float* x, int x_stride, int cols, int n, u16* out) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    int c = i % cols, r = i / cols;
+    float4 v = *(const float4*)(x + (size_t)r * x_stride + c);
+    *(uint2*)(out + i) = make_uint2((u32)f2h(v.x) | ((u32)f2h(v.y) << 16), (u32)f2h(v.z) | ((u32)f2h(v.w) << 16));
+}
+
+extern "C" __global__ void blas_scatter_d(const u16* c, float* y, int y_stride, int rows, int act, int n) {
+    int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    int d = i % rows, r = i / rows;
+    uint2 a = *(const uint2*)(c + i);
+    float4 v = make_float4(h2f((u16)a.x), h2f((u16)(a.x >> 16)), h2f((u16)a.y), h2f((u16)(a.y >> 16)));
+    float* yr = y + (size_t)r * y_stride + d;
+    yr[0] = act == 0 ? v.x : act == 1 ? silu(yr[0]) * v.x : yr[0] + v.x;
+    yr[1] = act == 0 ? v.y : act == 1 ? silu(yr[1]) * v.y : yr[1] + v.y;
+    yr[2] = act == 0 ? v.z : act == 1 ? silu(yr[2]) * v.z : yr[2] + v.z;
+    yr[3] = act == 0 ? v.w : act == 1 ? silu(yr[3]) * v.w : yr[3] + v.w;
+}
+
 // ---- attention prefill (flash, tensor cores) ----
 
 // grid = (ceil(T / 64), heads), block = 128: warp w owns queries 16w .. 16w + 15 of the tile. Query t (position
@@ -6541,8 +6876,11 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         cp_async_wait<1>();  // sm_80+: this K tile, its V tile may still be in flight; sm_70: already copied here
 #endif
         __syncthreads();
-        // QSA: the tile's 8 blocks are bits (k0 >> 2) & 31 .. + 7 of one mask word per row. A warp whose 16 rows see
-        // none of them skips the tile (its keys would add exactly nothing).
+        // QSA: the tile's FA_BKL / 4 blocks are bits (k0 >> 2) & 31 .. + FA_BKL / 4 - 1 of one mask word per row,
+        // shifted down so bit (key - k0) >> 2 is the block of `key`. At 16-key tiles k0 is not a multiple of 32, so
+        // the shifted word must be read tile-relative and cut to the tile's 4 blocks. A warp whose 16 rows see none
+        // of them skips the tile (its keys would add exactly nothing).
+        constexpr unsigned VM = (1u << (FA_BKL / 4)) - 1;
 #if __CUDA_ARCH__ < 800 && GEMM_TC
         // m8n8k4 query rows: the lane owns rows 8*j + (t & 1) + 2*p2 + 4*hi of the warp tile, so four `vis` words.
         int qp2[2][2];
@@ -6552,17 +6890,17 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
 #pragma unroll
             for (int p2 = 0; p2 < 2; p2++) {
                 qp2[j][p2] = pos0 + q0 + warp * 16 + 8 * j + (t4 & 1) + 2 * p2 + 4 * (g >> 2);
-                vis2[j][p2] = 0xff;
+                vis2[j][p2] = VM;
             }
         if (qm)
             for (int j = 0; j < 2; j++)
                 for (int p2 = 0; p2 < 2; p2++)
-                    vis2[j][p2] = (qm[(size_t)(qp2[j][p2] - pos0) * mw + (k0 >> 7)] >> ((k0 >> 2) & 31)) & 0xff;
+                    vis2[j][p2] = (qm[(size_t)(qp2[j][p2] - pos0) * mw + (k0 >> 7)] >> ((k0 >> 2) & 31)) & VM;
         bool skip = qm && !__any_sync(0xffffffff, (vis2[0][0] | vis2[0][1] | vis2[1][0] | vis2[1][1]) != 0);
 #else
-        unsigned vis[2] = {0xff, 0xff};
+        unsigned vis[2] = {VM, VM};
         if (qm)
-            for (int r = 0; r < 2; r++) vis[r] = (qm[(size_t)(qp[r] - pos0) * mw + (k0 >> 7)] >> ((k0 >> 2) & 31)) & 0xff;
+            for (int r = 0; r < 2; r++) vis[r] = (qm[(size_t)(qp[r] - pos0) * mw + (k0 >> 7)] >> ((k0 >> 2) & 31)) & VM;
         bool skip = qm && !__any_sync(0xffffffff, (vis[0] | vis[1]) != 0);
 #endif
         float s[FA_BKL / 8][4] = {};
@@ -6682,7 +7020,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                         for (int e = 0; e < 2; e++) {
                             float& v = s2[kg][j][4 * p4 + 2 * p2 + e];
                             int key = k0 + 8 * (4 * kg + c) + (t4 & 2) + 4 * p4 + e;
-                            if (key > qp2[j][p2] || (win > 0 && key + win <= qp2[j][p2]) || !((vis2[j][p2] >> ((key >> 2) & 7)) & 1)) v = -INFINITY;
+                            if (key > qp2[j][p2] || (win > 0 && key + win <= qp2[j][p2]) || !((vis2[j][p2] >> ((key - k0) >> 2)) & 1)) v = -INFINITY;
                             mx = fmaxf(mx, v);
                         }
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
@@ -6726,7 +7064,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         for (int nt = 0; nt < FA_BKL / 8; nt++)
             for (int e = 0; e < 4; e++) {
                 int key = k0 + nt * 8 + 2 * t4 + (e & 1), r = e >> 1;
-                if (key > qp[r] || (win > 0 && key + win <= qp[r]) || !((vis[r] >> ((key >> 2) & 7)) & 1)) s[nt][e] = -INFINITY;
+                if (key > qp[r] || (win > 0 && key + win <= qp[r]) || !((vis[r] >> ((key - k0) >> 2)) & 1)) s[nt][e] = -INFINITY;
                 mx[r] = fmaxf(mx[r], s[nt][e]);
             }
         float c[2], ms[2];

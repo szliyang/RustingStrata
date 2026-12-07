@@ -11,7 +11,7 @@ pub const STEP_ROWS: usize = 4;
 const KV_START: usize = 512;
 /// The start when the slots do not all fit at `KV_START`.
 const KV_MIN: usize = 256;
-use crate::backend::{ATT_GQA_MIN, ATT_SPLITS, Backend, Buf, GpuTensor};
+use crate::backend::{att_gqa_min, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
 use crate::model::Model;
 use crate::ops::Sampler;
@@ -32,12 +32,16 @@ fn tally(routing: &[(i32, f32, i32)]) -> (usize, usize) {
 /// tokens fall on one side of ATT_GQA_MIN, i32::MAX (one head per block) or 0 (GQA) gives the same result and lets the
 /// backend launch only the kernel that works.
 fn gq_min(pos: usize, nt: usize) -> i32 {
-    let m = ATT_GQA_MIN as usize;
-    if pos + nt < m { i32::MAX } else if pos + 1 >= m { 0 } else { ATT_GQA_MIN }
+    let m = att_gqa_min();
+    if pos + nt < m as usize { i32::MAX } else if pos + 1 >= m as usize { 0 } else { m }
 }
 
 
+mod host_share;
 mod prefill;
+pub mod pf_prof;
+
+use host_share::{HOST_BLOCKS, HostShare};
 
 /// A tensor `GpuModel::load_part` never uploads: the PLE table stays on the CPU.
 fn cpu_only(name: &str) -> bool { name == "per_layer_token_embd.weight" }
@@ -101,48 +105,8 @@ enum Ffn {
     Moe { router: GpuTensor, shared: Option<Shared> },
 }
 
-/// The GPU's share of the experts that missed the cache: in a layer where a token misses at least `hmin`
-/// experts, `moe_route` gives the last of them to the GPU, which runs it with `moe_gemv` over the expert's weights in
-/// pinned host memory (read over PCIe, beside the CPU worker's experts) instead of leaving it to the CPU. Needs the
-/// model file in anonymous memory (`--arena`, gguf.rs), which the backend pins (`host_register`).
-/// `--host-share N` sets `hmin` (default 0: off; with the pinned CPU pool it measured slower).
 /// Most tokens a fused `hc_write_norm` takes (its ticket buffer); more run the two kernels.
 const HC_CNT: usize = 64;
-
-struct HostShare { hid: Buf, hmin: i32, layers: Vec<Option<HostLayer>> }
-
-/// Thread blocks of a host-share GEMV (per matrix): enough loads in flight to fill the PCIe link, few SMs held.
-const HOST_BLOCKS: usize = 8;
-
-/// One layer's expert tensors in host memory: gate and up (`up_off` bytes after gate, the same stride), down.
-#[derive(Clone, Copy)]
-struct HostLayer { gate: u64, up_off: i64, down: u64, stride_gu: usize, stride_d: usize }
-
-impl HostShare {
-    fn new(m: &Model, gpu: &dyn Backend, moe_layers: &[usize]) -> anyhow::Result<Option<HostShare>> {
-        let c = &m.cfg;
-        let hmin = m.w.g.moe.host_share;
-        let spans = m.w.g.anon_spans();
-        // The arena is pinned with or without the share: prompt staging then copies from it with one DMA.
-        let mut pinned = Vec::new();
-        if gpu.host_share() { for &(p, n) in &spans { if gpu.host_register(p, n)? { pinned.push((p, n)); } } }
-        if hmin < 2 || pinned.is_empty() || c.hadamard.is_some() || !m.loras.is_empty() { return Ok(None); }
-        let inside = |d: &[u8]| pinned.iter().any(|&(p, n)| d.as_ptr() as usize >= p && d.as_ptr() as usize + d.len() <= p + n);
-        let mut layers = vec![None; c.n_layer + 1];
-        for &il in moe_layers {
-            let (Ok(g), Ok(u), Ok(d)) = (m.w.layer(il, "ffn_gate_exps.weight"), m.w.layer(il, "ffn_up_exps.weight"), m.w.layer(il, "ffn_down_exps.weight")) else { continue };
-            if g.ty != u.ty || g.data.len() != u.data.len() || !(inside(g.data) && inside(u.data) && inside(d.data)) { continue; }
-            layers[il] = Some(HostLayer {
-                gate: g.data.as_ptr() as u64, up_off: u.data.as_ptr() as i64 - g.data.as_ptr() as i64, down: d.data.as_ptr() as u64,
-                stride_gu: g.data.len() / c.n_expert, stride_d: d.data.len() / c.n_expert,
-            });
-        }
-        let n = layers.iter().flatten().count();
-        if n == 0 { return Ok(None); }
-        crate::say!("host share: {n} MoE layers read a missed expert over PCIe when a token misses at least {hmin} (--host-share)");
-        Ok(Some(HostShare { hid: gpu.zeros::<i32>(crate::cpu_worker::TMAX * c.n_expert_used)?, hmin, layers }))
-    }
-}
 
 /// qwen4exp hyper-connection read weights (`{p}norm/down/up/inject.weight`, see `Model::hc_read`).
 struct HcRead { norm: GpuTensor, down: GpuTensor, up: GpuTensor, inject: Option<GpuTensor> }
@@ -175,9 +139,13 @@ fn alloc_saved(g: &dyn Backend, layers: &[Layer], host: bool) -> anyhow::Result<
 
 /// A saved conversation state in host memory: its tokens, the PLE tokens before it, the `slot` buffers and the KV
 /// rows of its positions in each attention layer.
-struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy> }
+/// `sys`: the state right after a system prompt (`stash`). It is kept when a conversation that starts with it is parked,
+/// and copied, not taken, when a prompt starts from it, so several system prompts stay reusable across conversations.
+#[derive(Clone)]
+struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool }
 
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
+#[derive(Clone)]
 struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
 
 impl Parked {
@@ -641,6 +609,9 @@ pub struct GpuModel<'a> {
     cpu_frac: f64,
     /// Eligible MoE layers since the last CPU timing sample.
     cpu_unsampled: usize,
+    /// Pinned host buffers the part before this one hands its prefill rows over in (`prefill_pipelined`), reused.
+    /// Declared after `gpu`, so they are freed after it.
+    hand: Vec<Box<dyn crate::backend::SharedHost>>,
 }
 
 /// Layer shares of `--split`: one positive number per device, such as `60,40`.
@@ -983,7 +954,7 @@ impl<'a> GpuModel<'a> {
                 let conv_dyn_len = if dc.conv_kernel_size > 0 && dc.conv_group_size > 0 {
                     TMAX * 2 * dc.conv_kernel_size * (dc.n_embd / dc.conv_group_size)
                 } else { 1 };
-                crate::say!(
+                crate::detail!(
                     "DFlash{} block-diffusion drafter loaded: {} layers (SWA={swa_cnt}, full={}), block_size={}, k={k}, w={}, target_layers={:?}",
                     if selector.is_some() { "2" } else { "" },
                     dc.n_layer,
@@ -1269,6 +1240,28 @@ impl<'a> GpuModel<'a> {
             };
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
+        // STRATA_MLOCK_EXPERTS has locked the experts' pages already; registering them with the device (`pin_host`)
+        // lets a prompt's staging copies DMA from the mapped file instead of a host copy through the pinned ring, which
+        // held the copies under the link's rate. Qwen3.8-Flash-Next UD-IQ4_XS: 57.6 GB in 7 s at load (HIP).
+        // Not when the model exceeds RAM: `weights::cold` drops each staged run's pages there, under the device.
+        // A backend whose registration copies the pages (`pin_cold_only`: CUDA on cards without read-only
+        // registration) takes only the layers with experts outside the slots, the only ones that ever stage.
+        if let Some(cache) = cache.as_ref().filter(|_| std::env::var_os("STRATA_MLOCK_EXPERTS").is_some_and(|v| v != "0") && crate::weights::fits_ram()) {
+            let t0 = std::time::Instant::now();
+            let mut bytes = 0usize;
+            let cold = |il: usize| cache.layer(il).is_some() && !(0..c.n_expert).all(|e| cache.resident(il, e));
+            'pin: for il in range.clone().filter(|&il| c.is_moe_layer(il) && (!gpu.pin_cold_only() || cold(il))) {
+                for name in crate::expert_cache::MATS {
+                    let Ok(w) = m.w.layer(il, name) else { continue };
+                    match gpu.pin_host(w.data) {
+                        Ok(true) => bytes += w.data.len(),
+                        Ok(false) => break 'pin,
+                        Err(e) => { crate::say!("warning: registering the expert pages failed at layer {il} ({e:#}); the rest stage through the ring"); break 'pin; }
+                    }
+                }
+            }
+            if bytes > 0 { crate::say!("expert pages: registered {} MB with the device in {:.1} s (staging copies DMA from them)", bytes >> 20, t0.elapsed().as_secs_f64()); }
+        }
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
         let hc_cnt = if c.hc_n > 0 { Some(gpu.zeros::<u32>(HC_CNT)?) } else { None };
         let host_exp = if cache.is_some() && !moe_layers.is_empty() { HostShare::new(m, &*gpu, &moe_layers)? } else { None };
@@ -1283,19 +1276,18 @@ impl<'a> GpuModel<'a> {
         let pids = if prefetch { Some(gpu.zeros::<i32>((c.n_layer + 1) * c.n_expert_used)?) } else { None };
         let mb = |b: usize| b as f64 / 1048576.0;
         crate::say!(
-            "plan: weights+state+scratch {:.0} MB (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB), expert slots {:.0} MB, resident experts {}/{}",
+            "GPU memory: {:.0} MB for weights and state (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB){}",
             mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() },
             if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
-            mb(cache.as_ref().map_or(0, |x| x.slot_bytes_total())),
-            cache.as_ref().map_or(0, |x| x.resident_count()), cache.as_ref().map_or(0, |x| x.total_experts()),
+            cache.as_ref().map_or(String::new(), |x| format!(", {} of {} experts on the GPU in {:.0} MB", x.resident_count(), x.total_experts(), mb(x.slot_bytes_total()))),
         );
         // R3: expert bytes per token and the per-layer working set, against the 6 MB L2 of the V100, so the prefetch
         // decision has numbers in the log (the attained GB/s is printed after a bench run).
         if let Some(ca) = &cache {
             let k = c.n_expert_used;
             let per = (0..ca.layers_len()).map(|il| ca.active_set_bytes(il, k)).max().unwrap_or(0);
-            crate::say!("expert traffic: {:.1} MB per layer active set (top-{k}), {:.1} MB per token over {} MoE layers{}",
+            crate::detail!("expert traffic: {:.1} MB per layer active set (top-{k}), {:.1} MB per token over {} MoE layers{}",
                 mb(per), mb(ca.token_bytes(k)), ca.total_experts() / c.n_expert.max(1),
                 if prefetch { ", next-layer L2 prefetch on (STRATA_MOE_PREFETCH)" } else { "" });
         }
@@ -1306,7 +1298,7 @@ impl<'a> GpuModel<'a> {
         let _ = &mut ext_draft;
         crate::weights::trim_working_set();
         Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
-                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage })
+                      cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, hand: Vec::new() })
     }
 
     /// Clear KV and recurrent state (and forget the `prefill_cached` prefix, whose KV this zeroes).
@@ -1409,10 +1401,17 @@ impl<'a> GpuModel<'a> {
         self.rows.clear();
         // The draft head has not seen the image rows; image prompts decode without MTP/DFlash.
         let t = self.tail_mut();
+        let head = t.mtp.is_some() || t.dflash.is_some();
         t.mtp = None;
         t.dflash = None;
         t.ext_draft = None;
         t.ext_draft_pend.clear();
+        // The host copies of saved states (parked, stashed) hold the head's buffers too, so they no longer fit.
+        if head {
+            self.parked.clear();
+            let mut p = Some(&mut *self);
+            while let Some(q) = p { q.sys = None; p = q.next.as_deref_mut(); }
+        }
         // Without a hash per image the prompt is not keyed: no reuse, nothing saved.
         let keep = if hashes.len() == p.images.len() { keep.min(p.ids.len() - 1) } else { 0 };
         let keys = p.cache_keys(hashes);
@@ -1881,13 +1880,19 @@ impl<'a> GpuModel<'a> {
     /// `save_state`, and keep a host copy of it as the state after `ids` (the system prompt).
     pub fn stash(&mut self, ids: &[u32]) -> anyhow::Result<()> {
         self.save_state()?;
-        let mut p = Some(self);
+        let mut p = Some(&mut *self);
         while let Some(q) = p {
             let data = q.slot().iter().map(|b| q.gpu.get::<u8>(b, 0, b.len())).collect::<anyhow::Result<_>>()?;
             q.saved_ids = ids.to_vec();
             q.sys = Some((data, q.saved_pos, q.saved_ple_prev, q.saved_ids.clone()));
             (q.saved_owner, q.sys_owner) = (q.owner, q.owner);
             p = q.next.as_deref_mut();
+        }
+        // Also keep it among the parked states: the per-slot stash holds one system prompt, a caller that alternates
+        // two would otherwise read each from scratch.
+        if let Some(mut pk) = self.snapshot_saved(self.cache_ram)? {
+            pk.sys = true;
+            self.insert_parked(pk);
         }
         Ok(())
     }
@@ -1925,11 +1930,13 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts }))
+        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false }))
     }
 
-    fn insert_parked(&mut self, pk: Parked) {
-        self.parked.retain(|old| !(old.owner == pk.owner && (pk.ids.starts_with(&old.ids) || old.ids == pk.ids)));
+    fn insert_parked(&mut self, mut pk: Parked) {
+        // A system-prompt state stays when a longer conversation that starts with it is parked.
+        pk.sys |= self.parked.iter().any(|old| old.sys && old.owner == pk.owner && old.ids == pk.ids);
+        self.parked.retain(|old| !(old.owner == pk.owner && (old.ids == pk.ids || (!old.sys && pk.ids.starts_with(&old.ids)))));
         self.parked.insert(0, pk);
         while self.parked.iter().map(Parked::bytes).sum::<usize>() > self.cache_ram { self.parked.pop(); }
     }
@@ -2124,7 +2131,7 @@ impl<'a> GpuModel<'a> {
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, owner, parts });
+            loaded.push(Parked { ids, owner, parts, sys: false });
         }
         Ok(loaded)
     }
