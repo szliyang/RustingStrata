@@ -1,5 +1,6 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
+// Change history: 20261208-2117 Pascal sm_61 (Tesla P40): QS<11> (Q3_K) gets the Pascal reads (FAST, get_fast: lanes 0 to 12 load the 104 bytes from the high bits to the scales as 8-byte pieces and 9 shuffles give every lane its sub-block's pieces; no branch, so the loads of the 4 unrolled super-blocks are issued together), and the dense kernel comes once more as gemv_q3_k_p5 with __launch_bounds__(256, 5), under which ptxas issues all 16 loads of those super-blocks before the first wait. The MoE kernel keeps the upstream reads through QM<T>. P40 harness, GB/s upstream -> gemv_q3_k -> gemv_q3_k_p5: 19456 x 2560 117 -> 136 -> 155, 19456 x 2048 110 -> 133 -> 151, 2560 x 9728 105 -> 127 -> 137, 2048 x 9728 75 -> 92 -> 130; bits identical to the upstream reads on 14 dense and 4 MoE shapes at every row phase. Q2_K stays as it is: 11 other read forms were no faster, and the same launch bounds won on 11 shapes but lost 7-10 % on three (rpw 1, 8192 to 9728 columns). The Rust side picks the kernel (gemv_p5 in src/cuda/mod.rs).
 // Change history: 20261207-2050 Pascal sm_61 (Tesla P40): merged upstream v1.6.1: ATT_RUN_CP keeps upstream's !STRATA_HIP beside ATT_SP_GQA; the source reads STRATA_HIP in an expression now, so a standalone compile needs it defined (src/cuda/mod.rs writes 0 for CUDA).
 // Change history: 20261207-0137 Pascal sm_61 (Tesla P40): moe_gemv_s_iq2_xs and moe_gemv_s_iq3_xxs, the MoE expert GEMV of IQ2_XS (2048 columns) and IQ3_XXS (512 columns) with the rows staged in shared memory through 16-byte loads (35B-A3B, 8 experts a launch: 36.0 -> 30.6 us and 30.6 -> 18.7 us); the Rust launch picks them (mod.rs: moe_staged_cfg), the row-a-warp kernels are unchanged.
 // Change history: 20261206-0244 Pascal sm_61 (Tesla P40): with the rotated V cache (V_MODE >= 4) the head_dim 256 prefill tile keeps 8 keys (FA_BK_FOR): the kernel's 4 KB static tro tile left no room for 16 in 48 KB, and the launch failed.
@@ -1055,8 +1056,48 @@ template <> struct QS<14> : QI<14> {  // Q6_K
         lo = (int)__vsub4(a_, 0x20202020u); hi = (int)__vsub4(c_, 0x20202020u);
     }
 };
+
+template <> struct QS<11> : QI<11> {  // Q3_K
+    static constexpr bool SH = false;
+    __device__ static void load() {}
+    static constexpr bool FAST = true;
+    // A block is 110 bytes, so rows are 2-aligned: the scales and `d` are read 2 bytes at a time.
+    __device__ static bool aligned(const u8* row) { return ((size_t)row & 1) == 0; }
+    // The whole warp, for a full super-block. The upstream reads take the high bits, the 2 low bits and the scales in
+    // separate loads whose addresses depend on loaded values, so a warp waits several times a super-block. Here lanes 0
+    // to 12 read the 104 bytes from the high bits to the scales as 8-byte pieces (one load a lane, from the 8-byte group
+    // the block starts in) and 9 shuffles give every lane the three 8-byte groups of its sub-block and its scale bytes.
+    // The values are the upstream ones: 2 low bits + 4 * high bit - 4, the scale 6 bits - 32.
+    __device__ static void get_fast(const u8* b, int sub, int& lo, int& hi, float& d, float& m) {
+        int n = sub >> 4, j = (sub >> 2) & 3, i0 = (sub & 3) << 3, is = n * 8 + 2 * j + (i0 >> 4);
+        const u8* a = (const u8*)((size_t)b & ~(size_t)7); int ph = (int)((size_t)b & 7), p4 = ph >> 2;
+        uint2 t = *(const uint2*)(a + 8 * min(sub, ph ? 13 : 12));
+        auto lwd = [&](int kk, u32& w0, u32& w1) {  // the 8 bytes at b + 8 kk
+            u32 s1 = __shfl_sync(0xffffffffu, p4 ? t.y : t.x, kk), s2 = __shfl_sync(0xffffffffu, t.y, kk + p4),
+                s3 = __shfl_sync(0xffffffffu, t.x, kk + 1);
+            int sh = 8 * (ph & 3);
+            w0 = p4 ? __funnelshift_r(s1, s3, sh) : __funnelshift_r(s1, s2, sh);
+            w1 = p4 ? __funnelshift_r(s3, s2, sh) : __funnelshift_r(s2, s3, sh);
+        };
+        u32 h0, h1, q0, q1, l0, l1;
+        lwd(i0 >> 3, h0, h1); lwd(4 + 4 * n + (i0 >> 3), q0, q1); lwd(12, l0, l1);
+        u32 tw = ph & 2 ? (ld16(b + 104) | (ld16(b + 106) << 16)) : ldu32(b + 104), dh = ld16(b + 108);
+        int low = (int)((((is & 4) ? l1 : l0) >> (8 * (is & 3) + 4 * (is >> 3))) & 0xFu);
+        int hs = (int)((tw >> (8 * (is & 3) + 2 * (is >> 2))) & 3u);
+        d = h2f((u16)dh) * (float)((low | (hs << 4)) - 32); m = 0.0f;
+        int qs = 2 * j, hb = 4 * n + j;
+        lo = (int)__vsub4(((q0 >> qs) & 0x03030303u) | (((h0 >> hb) & 0x01010101u) << 2), 0x04040404u);
+        hi = (int)__vsub4(((q1 >> qs) & 0x03030303u) | (((h1 >> hb) & 0x01010101u) << 2), 0x04040404u);
+    }
+};
 #endif
 
+// The reads of the MoE GEMV (`moe_gemv_*`): the dense ones, except Q3_K on Pascal, whose fast reads were up to 24 %
+// slower on the expert shapes (512 x 2048 and 2048 x 512; harness) and keep the upstream ones.
+template <int T> struct QM { using type = QS<T>; };
+#if STRATA_PASCAL
+template <> struct QM<11> { using type = QI<11>; };
+#endif
 // Whether Q has the Pascal reads (`FAST`): QI types and the other QS do not.
 template <class Q, class = void> struct q_fast { static constexpr bool value = false; };
 template <class Q> struct q_fast<Q, decltype(void(Q::FAST))> { static constexpr bool value = Q::FAST; };
@@ -1379,9 +1420,11 @@ DEF_MOE_GEMV_STAGED(iq3_xxs, 4, 18, 98, 2, 4, 4, 4, false, true)
 // quantization; nw = blockDim.x / 32, so STRATA_GEMV_BLOCK (128/256/512) only changes the launch shape.
 // moe_gemv: grid.y = k; weights at w + ids[k] * stride (skipped when ids[k] < 0), input x + (k / xg) * x_stride,
 // output y + k * rows. grid.z = 2 also runs a second matrix at byte offset w2 into output at byte offset y2.
+// DEF_IGEMV_ is the dense kernel (DEF_IGEMV_D_; LB = its launch bounds, empty = none) and the MoE one (DEF_IGEMV_M_).
 #define DEF_IGEMV(T, NAME, SBB) DEF_IGEMV_(T, NAME, SBB, false) DEF_IGEMV_(T, NAME##_p, SBB, true)
-#define DEF_IGEMV_(T, NAME, SBB, P)                                                                                   \
-    extern "C" __global__ void gemv_##NAME(const u8* w, const float* x, float* y, int rows, int cols, int rpw,   \
+#define DEF_IGEMV_(T, NAME, SBB, P) DEF_IGEMV_D_(T, NAME, SBB, P, ) DEF_IGEMV_M_(T, NAME, SBB, P)
+#define DEF_IGEMV_D_(T, NAME, SBB, P, LB)                                                                             \
+    extern "C" __global__ LB void gemv_##NAME(const u8* w, const float* x, float* y, int rows, int cols, int rpw,   \
                                            const signed char* xq, long long w2, long long y2, int rows2,        \
                                            float sc1, float sc2) {                                              \
         extern __shared__ __align__(16) signed char sx[];                                                       \
@@ -1396,7 +1439,8 @@ DEF_MOE_GEMV_STAGED(iq3_xxs, 4, 18, 98, 2, 4, 4, 4, false, true)
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
         for (int row = r0; row < r1; row += nw) gemv_row_q<T, SBB, P, QS<T>>(w + row * ROWB(cols, SBB), xs, xd, y, row, cols, sc); \
-    }                                                                                                           \
+    }
+#define DEF_IGEMV_M_(T, NAME, SBB, P)                                                                           \
     extern "C" __global__ void moe_gemv_##NAME(const u8* w, const int* ids, long long stride, const float* x,  \
                                                int x_stride, int xg, float* y, int rows, int cols, int rpw,      \
                                                long long w2, long long y2, const signed char* xq) {            \
@@ -1422,9 +1466,15 @@ DEF_MOE_GEMV_STAGED(iq3_xxs, 4, 18, 98, 2, 4, 4, 4, false, true)
         int nw = blockDim.x >> 5, warp = threadIdx.x >> 5;                                                      \
         int r0 = blockIdx.x * nw * rpw + warp, r1 = min(rows, r0 - warp + nw * rpw);                            \
         for (int row = r0; row < r1; row += nw)                                                                \
-            gemv_row_q<T, SBB, P, QS<T>>(we + row * ROWB(cols, SBB), xs, xd, y + (size_t)k * rows, row, cols);    \
+            gemv_row_q<T, SBB, P, typename QM<T>::type>(we + row * ROWB(cols, SBB), xs, xd, y + (size_t)k * rows, row, cols);    \
     }
 ITYPES(DEF_IGEMV)
+#if STRATA_PASCAL
+// Q3_K's dense kernel once more under its own name with __launch_bounds__(256, 5). Under the bounds ptxas issues the 16 loads
+// of a row's 4 unrolled super-blocks before the first wait; without them it issues 2 super-blocks, waits and computes. The
+// reads are QS<11>'s either way. The Rust side picks it (gemv_p5, src/cuda/mod.rs) with at most 256 threads a block.
+DEF_IGEMV_D_(11, q3_k_p5, 110, false, __launch_bounds__(256, 5))
+#endif
 
 // gemvn: y[t] = W x[t] for t < nt <= 4 (x t at x + t * xs, y t at y + t * ys); each weight block is read once.
 // grid.z = 2 also runs a second matrix of rows2 <= rows rows at byte offset w2 into output at byte offset y2, whose
