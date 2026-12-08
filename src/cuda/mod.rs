@@ -1,5 +1,6 @@
 //! CUDA context, NVRTC compile with a cubin disk cache, and launch wrappers for `kernels.cu`.
 //! One stream (plus a side stream for `batch`), event tracking off: buffers are passed to kernels as raw device pointers.
+// Change history: 20261208-2117 Pascal sm_61 (Tesla P40): gemv and gemvn launch gemv_q3_k_p5 for a Q3_K matrix of whole super-blocks (gemv_p5: the kernel under __launch_bounds__(256, 5), kernels.cu; a 512-thread STRATA_GEMV_BLOCK is halved to 256 there); the MoE GEMV and the other types are unchanged, STRATA_GEMV_P5=0 keeps the unbounded kernel, kernel_names_with adds the name on Pascal.
 // Change history: 20261207-2050 Pascal sm_61 (Tesla P40): merged upstream v1.6.1: kernel_names_with(sm80, dp4a, pascal) is pub(crate) (src/hip/mod.rs passes false), every name list has the 69 HIP helper kernels (dequant_h_*, dequant_hg_*, kv_to_h, q_to_h, att_softmax, att_scale, blas_scatter, blas_scatter_d, x_gather_h, x_gather_hg, x_to_h; the CUDA build compiles them and never launches them), the dp4a line prints through detail! (STRATA_VERBOSE=1), and the source prefix ends with STRATA_HIP 0.
 // Change history: 20261207-0137 Pascal sm_61 (Tesla P40): moe_gemv launches the staged expert GEMV moe_gemv_s_<type> for IQ2_XS (2048 columns) and IQ3_XXS (512 columns): moe_staged_cfg picks it and makes the launch one wave of resident blocks (STRATA_MOE_STAGED=0 turns it off); kernel_names loads the two names on Pascal. 20261207-0404: a warp keeps at most 8 / 12 tiles, so the 16 slots of the MTP verify keep the row-a-warp kernel for IQ2_XS.
 // Change history: 20261206-1254 Pascal sm_61 (Tesla P40): rms_norm takes 128 (256) threads for rows of at most 128 (256) values (the per-head Q/K norms of Qwen3): same bits, an SM holds 16 such rows in flight instead of 4. Qwen3-4B prefill at pp 512 / 4096: 1344.6 / 1056.5 -> 1389.8 / 1083.1 tok/s.
@@ -590,7 +591,7 @@ fn smem_log(family: &str, optin: usize, stat: usize, set: Option<usize>, carveou
 
 /// The kernel names to load from the cubin: the full list on sm_80+, without the int8 GEMM (`gemmi_*`, `gemmis_*` and
 /// `gemmd_*`, 23 non-float types x 3 fewer names) on a device where that code is not compiled in, plus the two staged
-/// expert GEMVs that only Pascal compiles. `dp4a` adds the `gemmi_*`/`gemmis_*` names without `gemmd_*` (the TU11x and HIP
+/// expert GEMVs and Q3_K's `gemv_q3_k_p5` that only Pascal compiles. `dp4a` adds the `gemmi_*`/`gemmis_*` names without `gemmd_*` (the TU11x and HIP
 /// backends, which run the int8 GEMM on the integer dot rather than tensor cores). Pure so a CPU test can pin the lists.
 pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool, pascal: bool) -> Vec<String> {
     let int8_i = move |&&t: &&GgmlType| (sm80 || dp4a) && !t.float_x();
@@ -603,6 +604,7 @@ pub(crate) fn kernel_names_with(sm80: bool, dp4a: bool, pascal: bool) -> Vec<Str
         .chain([64, 128, 256, 512].iter().flat_map(|h| [format!("attn_decode_{h}"), format!("attn_decode_gqa_{h}")]))
         .chain(["attn_decode_gqa4_128".to_string()])
         .chain(["iq2_xs", "iq3_xxs"].iter().filter(|_| pascal).map(|t| format!("moe_gemv_s_{t}")))
+        .chain(["q3_k"].iter().filter(|_| pascal).map(|t| format!("gemv_{t}_p5")))
         .chain(["kv_to_h", "q_to_h", "att_softmax", "att_scale", "blas_scatter", "x_gather_h", "x_gather_hg", "x_to_h", "blas_scatter_d"].map(String::from))
         .collect()
 }
@@ -659,6 +661,16 @@ fn prune_ptx(dir: &std::path::Path, age: std::time::Duration) {
         let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > age);
         if old && p.extension().is_some_and(|x| x == "ptx" || x == "cubin") { let _ = std::fs::remove_file(p); }
     }
+}
+
+/// Pascal's `gemv_q3_k_p5` (kernels.cu): the dense GEMV of a Q3_K matrix with whole super-blocks (cols a multiple of
+/// 256) takes the kernel under `__launch_bounds__(256, 5)`. Under the bounds ptxas issues the loads of the 4 unrolled
+/// super-blocks together: on the P40 harness +8 to +41 % over the same reads without them and +17 to +73 % over the
+/// upstream reads (14 dense shapes). The `_p` kernel of a partial last super-block, Q2_K (there the bounds lost 7-10 %
+/// on three shapes) and every other device keep the unbounded kernel. `STRATA_GEMV_P5=0` keeps it everywhere.
+/// Pure so a CPU test can pin it.
+pub(crate) fn gemv_p5(pascal: bool, ty: GgmlType, cols: usize) -> bool {
+    pascal && ty == GgmlType::Q3K && cols % 256 == 0 && std::env::var_os("STRATA_GEMV_P5").is_none_or(|v| v != "0")
 }
 
 /// Pascal's staged expert GEMV (`moe_gemv_s_<type>` in kernels.cu): (blocks a matrix, dynamic shared memory) when the launch
@@ -865,6 +877,14 @@ impl Gpu {
 
     pub fn zeros_slice<T: cudarc::driver::DeviceRepr + cudarc::driver::ValidAsZeroBits>(&self, n: usize) -> anyhow::Result<CudaSlice<T>> {
         Ok(self.stream.alloc_zeros::<T>(n.max(1))?)
+    }
+
+    /// The `_p5` launch of a dense Q3_K GEMV on Pascal (`gemv_p5`): the kernel name, and a 512-thread `STRATA_GEMV_BLOCK`
+    /// halved to the 256 the kernel is built for (the grid follows the rows a block covers then).
+    fn gemv_p5_launch(&self, ty: GgmlType, rows: usize, cols: usize, kn: &mut String, c: &mut LaunchConfig, rpw: i32) {
+        if !gemv_p5(self.pascal, ty, cols) { return; }
+        *kn = kname("gemv", ty) + "_p5";
+        if c.block_dim.0 > 256 { c.block_dim.0 = 256; c.grid_dim.0 = rows.div_ceil(8 * rpw as usize) as u32; }
     }
 
     /// GEMV column count (a multiple of 32 and of the type's block) and kernel name: a partial last super-block
@@ -1125,7 +1145,7 @@ impl Gpu {
             return Ok(());
         }
         if nt == 0 { bail!("gemvn: no inputs"); }
-        let (ncols, k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
+        let (ncols, mut k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
         let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         // Pascal copies a pre-quantized x into shared memory too (stage_xq in kernels.cu), so it asks for the same bytes.
@@ -1136,6 +1156,7 @@ impl Gpu {
         // (4 x 17408 columns is 77 KB). Run one token at a time there instead of failing the launch.
         if staged && c.shared_mem_bytes > self.max_smem {
             c.shared_mem_bytes = per;
+            self.gemv_p5_launch(w.ty, w.rows, w.cols, &mut k1, &mut c, rpw);
             for t in 0..nt {
                 let (xt, yt) = (x + 4 * t as u64 * x_stride as u64, y + 4 * t as u64 * y_stride as u64);
                 launch!(self, &k1, c, w.ptr, xt, yt, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
@@ -1144,6 +1165,7 @@ impl Gpu {
         }
         // One token: gemv, whose kernel has no nt branches (gemvn's nt = 4 path costs it registers).
         if nt == 1 {
+            self.gemv_p5_launch(w.ty, w.rows, w.cols, &mut k1, &mut c, rpw);
             launch!(self, &k1, c, w.ptr, x, y, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
             return Ok(());
         }
@@ -1703,8 +1725,9 @@ impl Backend for Gpu {
     }
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
-        let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
-        let (c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
+        let (ncols, mut kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
+        let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
+        self.gemv_p5_launch(w.ty, w.rows, w.cols, &mut kn, &mut c, rpw);
         launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32);
         Ok(())
     }
@@ -2719,6 +2742,26 @@ mod tests {
         assert_eq!(super::rpw_from(Some("4"), Some("0"), 16), 4);
         assert_eq!(super::rpw_from(Some("0"), Some("65"), 16), 16);
         assert_eq!(super::rpw_from(Some(" 8 "), None, 2), 8);
+    }
+
+    /// Q3_K's dense GEMV on Pascal is `gemv_q3_k_p5` for whole rows; Q2_K, a partial last super-block, every other device
+    /// and `STRATA_GEMV_P5=0` keep the unbounded kernel. CPU-only.
+    #[test]
+    fn gemv_p5_pascal_q3_k() {
+        use crate::quant::GgmlType::*;
+        unsafe { std::env::remove_var("STRATA_GEMV_P5") };
+        for cols in [256usize, 2560, 9728] { assert!(super::gemv_p5(true, Q3K, cols), "Q3_K {cols}"); }
+        for (pascal, ty, cols) in [(true, Q3K, 640), (true, Q2K, 2560), (true, Q4K, 2560), (false, Q3K, 2560)] {
+            assert!(!super::gemv_p5(pascal, ty, cols), "{} {cols}, pascal {pascal}", ty.name());
+        }
+        unsafe { std::env::set_var("STRATA_GEMV_P5", "0") };
+        assert!(!super::gemv_p5(true, Q3K, 2560), "STRATA_GEMV_P5=0");
+        unsafe { std::env::remove_var("STRATA_GEMV_P5") };
+        assert!(super::kernel_names_with(false, false, true).contains(&"gemv_q3_k_p5".to_string()));
+        for names in [super::kernel_names_with(true, false, false), super::kernel_names_with(false, false, false), super::kernel_names_with(false, true, false)] {
+            assert!(!names.iter().any(|n| n.ends_with("_p5")), "outside Pascal: {:?}",
+                names.iter().filter(|n| n.ends_with("_p5")).collect::<Vec<_>>());
+        }
     }
 
     /// Pascal's staged expert GEMV: the two shapes of the 35B-A3B in one wave of resident blocks (a P40 has 30 SMs) while a

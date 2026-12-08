@@ -194,6 +194,44 @@ fn moe_gemv_staged_matches_row_kernel() {
     }
 }
 
+/// Q2_K and Q3_K: the dense GEMV (gemv, and gemvn with 4 inputs) gives the bits of the MoE GEMV of one expert on the same
+/// weights. On Pascal the dense Q3_K kernels are `gemv_q3_k_p5` / `gemv_q3_k` with the reads of `QS<11>` while
+/// `moe_gemv_q3_k` keeps the upstream reads (`QM<T>` in kernels.cu), so this is their bit identity; elsewhere both are
+/// the upstream kernel.
+#[test]
+fn gemv_q2_k_q3_k_equal_moe_gemv_bit_for_bit() {
+    for (bk, gpu) in common::backends_except(&["vulkan"]) {
+        let gpu = &*gpu;
+        for ty in [GgmlType::Q2K, GgmlType::Q3K] {
+            for (rows, cols) in [(257usize, 2048usize), (2048, 2560), (64, 9728)] {
+                let nt = 4;
+                let data = random_tensor(ty, rows, cols, cols as u32 + ty as u32);
+                let b = gpu.alloc(data.len()).unwrap();
+                gpu.htod(&data, &b, 0).unwrap();
+                let dt = GpuTensor::new(ty, rows, cols, b);
+                let x = xs(nt * cols + 5)[5..].to_vec();
+                let ids = [0i32];
+                let (dx, ids) = (up(gpu, &x), up(gpu, &ids));
+                let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|f| f.to_bits()).collect() };
+                let dy = gpu.zeros::<f32>(nt * rows).unwrap();
+                gpu.gemv(&dt, dx.addr(), dy.addr()).unwrap();
+                let g = bits(&down::<f32>(gpu, &dy)[..rows]);
+                gpu.gemvn(&dt, dx.addr(), cols, dy.addr(), rows, nt).unwrap();
+                let gn: Vec<Vec<u32>> = down::<f32>(gpu, &dy).chunks(rows).map(bits).collect();
+                let ym = gpu.zeros::<f32>(rows).unwrap();
+                let moe: Vec<Vec<u32>> = (0..nt).map(|k| {
+                    gpu.moe_gemv(ty, rows, cols, dt.ptr, dt.bytes(), ids.addr(), 1, dx.addr() + (k * cols * 4) as u64, 0, 1, ym.addr(), None, 0).unwrap();
+                    bits(&down::<f32>(gpu, &ym))
+                }).collect();
+                let what = format!("{bk} gemv {} {rows}x{cols}", ty.name());
+                assert_eq!(g, moe[0], "{what}: gemv against moe_gemv");
+                for (k, gn) in gn.iter().enumerate() { assert_eq!(*gn, moe[k], "{what}: gemvn input {k} against moe_gemv"); }
+                eprintln!("op {what}: gemv and gemvn (4 inputs) equal the MoE GEMV of one expert, {rows} values each");
+            }
+        }
+    }
+}
+
 /// Achieved GEMV bandwidth per type (one dense matrix per type, plus 8-expert MoE GEMVs). Run with --ignored.
 /// gemvn over 1 to 4 inputs equals gemv per input, bit for bit, for every type.
 #[test]
