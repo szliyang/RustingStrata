@@ -1,5 +1,8 @@
 //! CUDA context, NVRTC compile with a cubin disk cache, and launch wrappers for `kernels.cu`.
 //! One stream (plus a side stream for `batch`), event tracking off: buffers are passed to kernels as raw device pointers.
+// Change history: 20261209-0910 Pascal sm_61 (Tesla P40): gemv_iq4 / Gpu::gemv_iq4_launch: the dense IQ4_XS GEMV of whole super-blocks below 65536 rows takes gemv_iq4_xs_b
+// (the engine's kernel under launch bounds, kernels.cu) with 384 threads and 1 / 2 / 1 / 4 / 2 rows a warp by row count (< 2048 / < 3072 / < 4096 / < 8192 / else);
+// STRATA_GEMV_IQ4=0 keeps the engine's launch.
 // Change history: 20261208-2117 Pascal sm_61 (Tesla P40): gemv and gemvn launch gemv_q3_k_p5 for a Q3_K matrix of whole super-blocks (gemv_p5: the kernel under __launch_bounds__(256, 5), kernels.cu; a 512-thread STRATA_GEMV_BLOCK is halved to 256 there); the MoE GEMV and the other types are unchanged, STRATA_GEMV_P5=0 keeps the unbounded kernel, kernel_names_with adds the name on Pascal.
 // Change history: 20261207-0137 Pascal sm_61 (Tesla P40): moe_gemv launches the staged expert GEMV moe_gemv_s_<type> for IQ2_XS (2048 columns) and IQ3_XXS (512 columns): moe_staged_cfg picks it and makes the launch one wave of resident blocks (STRATA_MOE_STAGED=0 turns it off); kernel_names loads the two names on Pascal. 20261207-0404: a warp keeps at most 8 / 12 tiles, so the 16 slots of the MTP verify keep the row-a-warp kernel for IQ2_XS.
 // Change history: 20261206-1254 Pascal sm_61 (Tesla P40): rms_norm takes 128 (256) threads for rows of at most 128 (256) values (the per-head Q/K norms of Qwen3): same bits, an SM holds 16 such rows in flight instead of 4. Qwen3-4B prefill at pp 512 / 4096: 1344.6 / 1056.5 -> 1389.8 / 1083.1 tok/s.
@@ -675,6 +678,7 @@ fn kernel_names_with_pascal(sm80: bool, dp4a: bool, pascal: bool) -> Vec<String>
         .chain(["kv_to_h", "q_to_h", "att_softmax", "att_scale", "blas_scatter", "x_gather_h", "x_gather_hg", "x_to_h", "blas_scatter_d"].map(String::from))
         .chain(["iq2_xs", "iq3_xxs"].iter().filter(|_| pascal).map(|t| format!("moe_gemv_s_{t}")))
         .chain(["q3_k"].iter().filter(|_| pascal).map(|t| format!("gemv_{t}_p5")))
+        .chain(["iq4_xs"].iter().filter(|_| pascal).map(|t| format!("gemv_{t}_b")))
         .collect()
 }
 
@@ -740,6 +744,24 @@ fn prune_ptx(dir: &std::path::Path, age: std::time::Duration) {
 /// Pure so a CPU test can pin it.
 pub(crate) fn gemv_p5(pascal: bool, ty: GgmlType, cols: usize) -> bool {
     pascal && ty == GgmlType::Q3K && cols % 256 == 0 && std::env::var_os("STRATA_GEMV_P5").is_none_or(|v| v != "0")
+}
+
+/// Pascal's `gemv_iq4_xs_b` (kernels.cu): the dense GEMV of an IQ4_XS matrix with whole super-blocks (cols a multiple of
+/// 256) and fewer than 65536 rows takes the engine's kernel under `__launch_bounds__(512, 3)`: 40 registers instead of
+/// 47, so an SM holds 4 blocks of 384 threads instead of 3. It runs with 384 threads and the rows a warp that the row
+/// count calls for: 1 below 2048 rows, 2 below 3072, 1 below 4096, 4 below 8192 and 2 from there, the best of 1 / 2 / 4 /
+/// 8 rows a warp at each row count. Measured on the P40 with the engine's cubins (harness, cold weights, 20261209)
+/// against the engine's launch: Qwen3-4B's gate / up pair 9728 x 2560 102.4 -> 99.7 us, 4096 x 2560 27.7 -> 25.7,
+/// 1024 x 2560 10.2 -> 8.9, 2560 x 4096 29.1 -> 25.1 and 2560 x 9728 63.7 -> 55.9 (2560 rows: 12 to 14 %), 2560 x 5120
+/// and 2560 x 8192 12 to 13 %; a 151936 x 2560 head (742 us) does not gain, so 65536 rows and more keep the engine's
+/// launch. A partial last super-block and every other launch take the engine's kernel and launch (`None`);
+/// `STRATA_GEMV_IQ4=0` keeps them everywhere. Pure so a CPU test can pin it.
+pub(crate) fn gemv_iq4(pascal: bool, ty: GgmlType, rows: usize, cols: usize) -> Option<(usize, usize)> {
+    if !pascal || ty != GgmlType::IQ4XS || cols % 256 != 0 || rows >= 65536 || std::env::var_os("STRATA_GEMV_IQ4").is_some_and(|v| v == "0") {
+        return None;
+    }
+    let rpw = if rows < 2048 { 1 } else if rows < 3072 { 2 } else if rows < 4096 { 1 } else if rows < 8192 { 4 } else { 2 };
+    Some((384, rpw))
 }
 
 /// Pascal's staged expert GEMV (`moe_gemv_s_<type>` in kernels.cu): (blocks a matrix, dynamic shared memory) when the launch
@@ -1002,6 +1024,19 @@ impl Gpu {
         *kn = kname("gemv", ty) + "_p5";
         if c.block_dim.0 > 256 { c.block_dim.0 = 256; c.grid_dim.0 = rows.div_ceil(8 * rpw as usize) as u32; }
     }
+
+    /// Pascal's dense IQ4_XS launch (`gemv_iq4`): the kernel name (`gemv_iq4_xs_b`), the block and the rows a warp of the
+    /// dense GEMV for one matrix. A `STRATA_GEMV_BLOCK` / `STRATA_GEMV_BLOCK_DENSE` or `STRATA_RPW` / `STRATA_RPW_DENSE`
+    /// value keeps its own half (the block, 128 to 512 threads here, or the rows a warp); the grid follows both.
+    fn gemv_iq4_launch(&self, ty: GgmlType, rows: usize, cols: usize, kn: &mut String, c: &mut LaunchConfig, rpw: &mut i32) {
+        let Some((block, r)) = gemv_iq4(self.pascal, ty, rows, cols) else { return };
+        *kn = kname("gemv", ty) + "_b";
+        let set = |n: &str| std::env::var_os(n).is_some();
+        if !set("STRATA_GEMV_BLOCK") && !set("STRATA_GEMV_BLOCK_DENSE") { c.block_dim.0 = block as u32; }
+        if !set("STRATA_RPW") && !set("STRATA_RPW_DENSE") { *rpw = r as i32; }
+        c.grid_dim.0 = rows.div_ceil((c.block_dim.0 as usize / 32) * *rpw as usize) as u32;
+    }
+
 
     /// GEMV column count (a multiple of 32 and of the type's block) and kernel name: a partial last super-block
     /// (cols % 256 != 0) takes the `_p` kernel, keeping its tail out of the full-row one.
@@ -1304,7 +1339,7 @@ impl Gpu {
     fn gemvq_part(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, xdo: i64, y: u64, y_stride: usize, nt: usize, pair: (i64, i64, i32, f32), z: u32) -> anyhow::Result<()> {
         if nt == 0 { bail!("gemvn: no inputs"); }
         let (ncols, mut k1) = Self::gemv_cols("gemv", w.ty, w.cols)?;
-        let (mut c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
+        let (mut c, mut rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
         let per = c.shared_mem_bytes;
         // Pascal copies a pre-quantized x into shared memory too (stage_xq in kernels.cu), so it asks for the same bytes.
         let staged = xq == 0 || self.pascal;
@@ -1316,6 +1351,7 @@ impl Gpu {
             c.shared_mem_bytes = per;
             if xq == 0 {
                 self.gemv_p5_launch(w.ty, w.rows, w.cols, &mut k1, &mut c, rpw);
+                self.gemv_iq4_launch(w.ty, w.rows, w.cols, &mut k1, &mut c, &mut rpw);
                 for t in 0..nt {
                     let (xt, yt) = (x + 4 * t as u64 * x_stride as u64, y + 4 * t as u64 * y_stride as u64);
                     launch!(self, &k1, c, w.ptr, xt, yt, w.rows as i32, ncols, rpw, 0u64, pair.0, pair.1, pair.2, w.scale, pair.3);
@@ -1334,6 +1370,7 @@ impl Gpu {
         // One token: gemv, whose kernel has no nt branches (gemvn's nt = 4 path costs it registers).
         if nt == 1 && (xq == 0 || xdo == w.cols as i64) {
             self.gemv_p5_launch(w.ty, w.rows, w.cols, &mut k1, &mut c, rpw);
+            self.gemv_iq4_launch(w.ty, w.rows, w.cols, &mut k1, &mut c, &mut rpw);
             launch!(self, &k1, c, w.ptr, x, y, w.rows as i32, ncols, rpw, xq, pair.0, pair.1, pair.2, w.scale, pair.3);
             return Ok(());
         }
@@ -2051,8 +2088,9 @@ impl Backend for Gpu {
 
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()> {
         let (ncols, mut kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
-        let (mut c, rpw) = Self::gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| Self::gemv_cfg(w.ty, w.rows, w.cols, 1));
+        let (mut c, mut rpw) = Self::gemv_cfg_sk(w.ty, w.rows, w.cols).unwrap_or_else(|| Self::gemv_cfg(w.ty, w.rows, w.cols, 1));
         self.gemv_p5_launch(w.ty, w.rows, w.cols, &mut kn, &mut c, rpw);
+        self.gemv_iq4_launch(w.ty, w.rows, w.cols, &mut kn, &mut c, &mut rpw);
         launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32);
         Ok(())
     }
@@ -3333,6 +3371,27 @@ mod tests {
                 names.iter().filter(|n| n.ends_with("_p5")).collect::<Vec<_>>());
         }
     }
+
+    /// Pascal's dense IQ4_XS launch is `gemv_iq4_xs_b` at 384 threads below 65536 rows: 1 / 2 / 1 / 4 / 2 rows a warp
+    /// (< 2048 / < 3072 / < 4096 / < 8192 rows / else). A partial last super-block, `STRATA_GEMV_IQ4=0`, every other
+    /// device and every other type keep the engine's launch and kernel. CPU-only.
+    #[test]
+    fn gemv_iq4_launch_pascal() {
+        use crate::quant::GgmlType::*;
+        unsafe { std::env::remove_var("STRATA_GEMV_IQ4") };
+        for (rows, want) in [(1024usize, (384usize, 1usize)), (2047, (384, 1)), (2048, (384, 2)), (3071, (384, 2)), (3072, (384, 1)), (4095, (384, 1)), (4096, (384, 4)), (8191, (384, 4)), (8192, (384, 2)), (65535, (384, 2))] {
+            assert_eq!(super::gemv_iq4(true, IQ4XS, rows, 2560), Some(want), "IQ4_XS {rows} rows");
+        }
+        for (pascal, ty, rows, cols) in [(true, IQ4XS, 65536usize, 2560usize), (true, IQ4XS, 4096, 640), (true, Q3K, 4096, 2560), (true, IQ4NL, 4096, 2560), (false, IQ4XS, 4096, 2560)] {
+            assert!(super::gemv_iq4(pascal, ty, rows, cols).is_none(), "{} {rows} rows, pascal {pascal}", ty.name());
+        }
+        assert!(super::kernel_names_with_pascal(false, false, true).contains(&"gemv_iq4_xs_b".to_string()));
+        assert!(!super::kernel_names_with_pascal(true, true, false).contains(&"gemv_iq4_xs_b".to_string()));
+        unsafe { std::env::set_var("STRATA_GEMV_IQ4", "0") };
+        assert!(super::gemv_iq4(true, IQ4XS, 4096, 2560).is_none(), "STRATA_GEMV_IQ4=0");
+        unsafe { std::env::remove_var("STRATA_GEMV_IQ4") };
+    }
+
 
     /// Pascal's staged expert GEMV: the two shapes of the 35B-A3B in one wave of resident blocks (a P40 has 30 SMs) while a
     /// warp gets at most 8 / 12 tiles; more matrices, every other shape, alignment or architecture stay with the row-a-warp kernel.
