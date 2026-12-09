@@ -1,5 +1,6 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
+// Change history: 20261209-0910 Pascal sm_61 (Tesla P40): gemv_iq4_xs_b under __launch_bounds__(512, 3) (mod.rs: gemv_iq4).
 // Change history: 20261208-2117 Pascal sm_61 (Tesla P40): QS<11> (Q3_K) gets branchless Pascal reads and dense gemv_q3_k_p5 under __launch_bounds__(256, 5) (mod.rs: gemv_p5).
 // Change history: 20261207-0137 Pascal sm_61 (Tesla P40): moe_gemv_s_iq2_xs and moe_gemv_s_iq3_xxs, the MoE expert GEMV of IQ2_XS and IQ3_XXS with rows staged in shared memory.
 // Change history: 20261206-1241 Pascal sm_61 (Tesla P40): attn_decode_t (GQA entry) and attn_merge keep 64 positions a working split, at least 4, on Pascal: the GQA4 kernel of Qwen3-4B now also serves the contexts below ATT_GQA_MIN (the Rust launch).
@@ -1764,6 +1765,10 @@ ITYPES(DEF_IGEMV)
 // of a row's 4 unrolled super-blocks before the first wait; without them it issues 2 super-blocks, waits and computes. The
 // reads are QS<11>'s either way. The Rust side picks it (gemv_p5, src/cuda/mod.rs) with at most 256 threads a block.
 DEF_IGEMV_D_(11, q3_k_p5, 110, false, __launch_bounds__(256, 5))
+// IQ4_XS's dense kernel of whole super-blocks once more under __launch_bounds__(512, 3): the same source, 40 registers
+// instead of 47, so an SM holds 4 blocks of 384 threads instead of 3. The Rust side picks it (gemv_iq4) with 384 threads
+// and the rows a warp that the row count calls for.
+DEF_IGEMV_D_(23, iq4_xs_b, 136, false, __launch_bounds__(512, 3))
 #endif
 
 // gemvn: y[t] = W x[t] for t < nt <= 4 (x t at x + t * xs, y t at y + t * ys); each weight block is read once.

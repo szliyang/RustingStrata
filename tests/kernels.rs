@@ -1,4 +1,6 @@
 //! Kernel tests, run on every backend that opens (`common::backends`).
+//! Change history: 20261209-0910 Pascal sm_61 (Tesla P40): gemv_equal_moe_gemv_bit_for_bit also covers IQ4_XS (gemv_iq4_xs_b, the engine's kernel under launch bounds, against
+//! the MoE kernel's upstream reads) at 384 threads and 1, 2 and 4 rows a warp, with partial blocks.
 //! Change history: 20261207-0137 Pascal sm_61 (Tesla P40): moe_gemv_staged_matches_row_kernel, the staged expert GEMV against the row-a-warp kernel bit for bit on the shapes it serves.
 mod common;
 use common::{down, up};
@@ -194,16 +196,17 @@ fn moe_gemv_staged_matches_row_kernel() {
     }
 }
 
-/// Q2_K and Q3_K: the dense GEMV (gemv, and gemvn with 4 inputs) gives the bits of the MoE GEMV of one expert on the same
-/// weights. On Pascal the dense Q3_K kernels are `gemv_q3_k_p5` / `gemv_q3_k` with the reads of `QS<11>` while
-/// `moe_gemv_q3_k` keeps the upstream reads (`QM<T>` in kernels.cu), so this is their bit identity; elsewhere both are
-/// the upstream kernel.
+/// Q2_K, Q3_K and IQ4_XS: the dense GEMV (gemv, and gemvn with 4 inputs) gives the bits of the MoE GEMV of one expert on
+/// the same weights. On Pascal the dense Q3_K kernels are `gemv_q3_k_p5` / `gemv_q3_k` with the reads of `QS<11>` and the
+/// dense IQ4_XS kernel of whole super-blocks is `gemv_iq4_xs_b` (the engine's kernel under launch bounds) at 384 threads
+/// from `gemv_iq4_launch` (1, 2 or 4 rows a warp, partial blocks), while `moe_gemv_q3_k` and `moe_gemv_iq4_xs` keep the
+/// upstream reads (`QM<T>` in kernels.cu), so this is their bit identity; elsewhere both are the upstream kernel.
 #[test]
-fn gemv_q2_k_q3_k_equal_moe_gemv_bit_for_bit() {
+fn gemv_equal_moe_gemv_bit_for_bit() {
     for (bk, gpu) in common::backends_except(&["vulkan"]) {
         let gpu = &*gpu;
-        for ty in [GgmlType::Q2K, GgmlType::Q3K] {
-            for (rows, cols) in [(257usize, 2048usize), (2048, 2560), (64, 9728)] {
+        for ty in [GgmlType::Q2K, GgmlType::Q3K, GgmlType::IQ4XS] {
+            for (rows, cols) in [(257usize, 2048usize), (2048, 2560), (64, 9728), (2560, 4096), (4096, 2560)] {
                 let nt = 4;
                 let data = random_tensor(ty, rows, cols, cols as u32 + ty as u32);
                 let b = gpu.alloc(data.len()).unwrap();
