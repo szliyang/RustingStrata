@@ -1,5 +1,7 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
+// Change history: 20261209-0910 Pascal sm_61 (Tesla P40): gemv_iq4_xs_b: the dense IQ4_XS kernel once more under __launch_bounds__(512, 3) (40 registers instead of 47,
+// so an SM holds 4 blocks of 384 threads instead of 3); the source is the engine's kernel, so the sums are bit-identical. The Rust side picks it (gemv_iq4, src/cuda/mod.rs).
 // Change history: 20261208-2117 Pascal sm_61 (Tesla P40): QS<11> (Q3_K) gets the Pascal reads (FAST, get_fast: lanes 0 to 12 load the 104 bytes from the high bits to the scales as 8-byte pieces and 9 shuffles give every lane its sub-block's pieces; no branch, so the loads of the 4 unrolled super-blocks are issued together), and the dense kernel comes once more as gemv_q3_k_p5 with __launch_bounds__(256, 5), under which ptxas issues all 16 loads of those super-blocks before the first wait. The MoE kernel keeps the upstream reads through QM<T>. P40 harness, GB/s upstream -> gemv_q3_k -> gemv_q3_k_p5: 19456 x 2560 117 -> 136 -> 155, 19456 x 2048 110 -> 133 -> 151, 2560 x 9728 105 -> 127 -> 137, 2048 x 9728 75 -> 92 -> 130; bits identical to the upstream reads on 14 dense and 4 MoE shapes at every row phase. Q2_K stays as it is: 11 other read forms were no faster, and the same launch bounds won on 11 shapes but lost 7-10 % on three (rpw 1, 8192 to 9728 columns). The Rust side picks the kernel (gemv_p5 in src/cuda/mod.rs).
 // Change history: 20261207-2050 Pascal sm_61 (Tesla P40): merged upstream v1.6.1: ATT_RUN_CP keeps upstream's !STRATA_HIP beside ATT_SP_GQA; the source reads STRATA_HIP in an expression now, so a standalone compile needs it defined (src/cuda/mod.rs writes 0 for CUDA).
 // Change history: 20261207-0137 Pascal sm_61 (Tesla P40): moe_gemv_s_iq2_xs and moe_gemv_s_iq3_xxs, the MoE expert GEMV of IQ2_XS (2048 columns) and IQ3_XXS (512 columns) with the rows staged in shared memory through 16-byte loads (35B-A3B, 8 experts a launch: 36.0 -> 30.6 us and 30.6 -> 18.7 us); the Rust launch picks them (mod.rs: moe_staged_cfg), the row-a-warp kernels are unchanged.
@@ -1474,6 +1476,10 @@ ITYPES(DEF_IGEMV)
 // of a row's 4 unrolled super-blocks before the first wait; without them it issues 2 super-blocks, waits and computes. The
 // reads are QS<11>'s either way. The Rust side picks it (gemv_p5, src/cuda/mod.rs) with at most 256 threads a block.
 DEF_IGEMV_D_(11, q3_k_p5, 110, false, __launch_bounds__(256, 5))
+// IQ4_XS's dense kernel of whole super-blocks once more under __launch_bounds__(512, 3): the same source, 40 registers
+// instead of 47, so an SM holds 4 blocks of 384 threads instead of 3. The Rust side picks it (gemv_iq4) with 384 threads
+// and the rows a warp that the row count calls for.
+DEF_IGEMV_D_(23, iq4_xs_b, 136, false, __launch_bounds__(512, 3))
 #endif
 
 // gemvn: y[t] = W x[t] for t < nt <= 4 (x t at x + t * xs, y t at y + t * ys); each weight block is read once.
