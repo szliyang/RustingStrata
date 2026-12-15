@@ -1,5 +1,6 @@
 //! CUDA context, NVRTC compile with a cubin disk cache, and launch wrappers for `kernels.cu`.
 //! One stream (plus a side stream for `batch`), event tracking off: buffers are passed to kernels as raw device pointers.
+// Change history: 20261215-1115 Pascal sm_61 (Tesla P40): STRATA_PASCAL_HD256_TILE=64x8|32x16 runtime switch (default 64x8) with matching cubin cache key and attn_prefill_geom_with.
 // Change history: 20261209-0910 Pascal sm_61 (Tesla P40): gemv_iq4 / Gpu::gemv_iq4_launch: the dense IQ4_XS GEMV of whole super-blocks below 65536 rows takes gemv_iq4_xs_b
 // (the engine's kernel under launch bounds, kernels.cu) with 384 threads and 1 / 2 / 1 / 4 / 2 rows a warp by row count (< 2048 / < 3072 / < 4096 / < 8192 / else);
 // STRATA_GEMV_IQ4=0 keeps the engine's launch.
@@ -188,6 +189,8 @@ pub struct Gpu {
     turing: bool,
     /// sm_61 (Pascal): the CUDA-core path of the GTX 16 cards, and 48 KB of shared memory a block.
     pascal: bool,
+    /// Selected Pascal `head_dim = 256` prefill tile (`STRATA_PASCAL_HD256_TILE`), read once in `Gpu::new`.
+    pascal_hd256_tile: PascalHd256Tile,
     /// The device's opt-in shared memory per block (96 KB on Ampere, 64 KB on Turing).
     max_smem: u32,
     /// `argmax_rows` partials, AMAX_PARTS per row.
@@ -397,9 +400,37 @@ pub(crate) fn gemv_block_from(global: Option<&str>, family: Option<&str>) -> u32
         .unwrap_or(256)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PascalHd256Tile { T64x8, T32x16 }
+
+impl PascalHd256Tile {
+    const fn bq_bk(self) -> (usize, usize) {
+        match self { Self::T64x8 => (64, 8), Self::T32x16 => (32, 16) }
+    }
+    const fn label(self) -> &'static str {
+        match self { Self::T64x8 => "64x8", Self::T32x16 => "32x16" }
+    }
+}
+
+pub(crate) fn pascal_hd256_tile_from(v: Option<&str>) -> PascalHd256Tile {
+    match v.map(str::trim) {
+        Some("32x16") => PascalHd256Tile::T32x16,
+        _ => PascalHd256Tile::T64x8,
+    }
+}
+
+pub(crate) fn pascal_hd256_tile() -> PascalHd256Tile {
+    pascal_hd256_tile_from(std::env::var("STRATA_PASCAL_HD256_TILE").ok().as_deref())
+}
+
 fn source(k_mode: u32, v_mode: u32, gemm_tc: bool) -> String { source_with(k_mode, v_mode, gemm_tc, Tune::from_env()) }
 
 fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
+    source_with_tile(k_mode, v_mode, gemm_tc, tune, PascalHd256Tile::T64x8)
+}
+
+fn source_with_tile(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune, pascal_tile: PascalHd256Tile) -> String {
+    let (p_bq, p_bk) = pascal_tile.bq_bk();
     let join = |v: Vec<String>| v.join(",");
     format!(
         "__device__ const unsigned long long iq2xs_grid[512] = {{{}}};\n\
@@ -413,7 +444,7 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
          __device__ const float tq_lut[4096] = {{{}}};\n\
           #define LLAMA_Q8 {}\n#define KV_MODE {}\n#define K_MODE {}\n#define V_MODE {}\n#define TQ_KBITS {}\n#define TQ_VBITS {}\n#define GEMM_TC {}\n\
          #define GEMM_BM {}\n#define GEMM_BK {}\n#define GEMM_MIN_BLOCKS {}\n#define GEMV_LOADW {}\n\
-         #define FA_BQ {}\n#define FA_BK {}\n#define STRATA_HIP 0\n{}",
+         #define FA_BQ {}\n#define FA_BK {}\n#define PASCAL_HD256_BQ {}\n#define PASCAL_HD256_BK {}\n#define STRATA_HIP 0\n{}",
         join(IQ2XS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
         join(IQ2XXS_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
         join(IQ2S_GRID.iter().map(|v| format!("{v:#x}ULL")).collect()),
@@ -436,6 +467,8 @@ fn source_with(k_mode: u32, v_mode: u32, gemm_tc: bool, tune: Tune) -> String {
         tune.gemv_loadw,
         FA_BQ,
         FA_BK,
+        p_bq,
+        p_bk,
         include_str!("kernels.cu"),
     )
 }
@@ -458,14 +491,21 @@ pub(crate) const fn attn_prefill_smem_bk(hd: usize, bk: usize) -> usize {
 
 /// Host launch geometry `(bq, bk, threads, dynamic_smem)` for `attn_prefill_{hd}`, matching `FA_BQ_FOR`, `FA_BK_FOR`,
 /// and `FA_THREADS_FOR` in `kernels.cu`.
-pub(crate) const fn attn_prefill_geom(hd: usize, pascal: bool, turing: bool, llama: bool) -> (usize, usize, u32, usize) {
+pub(crate) const fn attn_prefill_geom_with(hd: usize, pascal: bool, turing: bool, llama: bool, tile: PascalHd256Tile) -> (usize, usize, u32, usize) {
     if pascal && hd == 256 && !llama {
-        (32, 16, 64, attn_prefill_smem_bq_bk(256, 32, 16))
+        match tile {
+            PascalHd256Tile::T64x8 => (64, 8, 128, 2 * (64 + 2 * 8) * (256 + ATTN_SMEM_PAD)),
+            PascalHd256Tile::T32x16 => (32, 16, 64, attn_prefill_smem_bq_bk(256, 32, 16)),
+        }
     } else if turing && hd == 256 {
         (FA_BQ, 16, 128, attn_prefill_smem_bk(256, 16))
     } else {
         (FA_BQ, FA_BK, 128, attn_prefill_smem_bk(hd, FA_BK))
     }
+}
+
+pub(crate) fn attn_prefill_geom(hd: usize, pascal: bool, turing: bool, llama: bool) -> (usize, usize, u32, usize) {
+    attn_prefill_geom_with(hd, pascal, turing, llama, pascal_hd256_tile())
 }
 
 /// Whether `attn_prefill_gather` has a variant for these heads: head_dim 256 and a query group (nh / nkv) the
@@ -548,7 +588,11 @@ fn turing_fma(name: &str, cc: (i32, i32), gemm_fma: bool, keep_tc: bool) -> bool
 /// The kernel source a device compiles: `source()`, with `#define MMA_FMA 1` in front when `turing_fma` picked the
 /// CUDA-core branch. The define is part of the text the cubin cache key hashes, so the two variants never share a file.
 fn device_source(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool) -> String {
-    let src = source(k_mode, v_mode, gemm_tc);
+    device_source_with_tile(k_mode, v_mode, gemm_tc, mma_fma, PascalHd256Tile::T64x8)
+}
+
+fn device_source_with_tile(k_mode: u32, v_mode: u32, gemm_tc: bool, mma_fma: bool, pascal_tile: PascalHd256Tile) -> String {
+    let src = source_with_tile(k_mode, v_mode, gemm_tc, Tune::from_env(), pascal_tile);
     if mma_fma { format!("#define MMA_FMA 1\n{src}") } else { src }
 }
 
@@ -956,6 +1000,7 @@ impl Gpu {
         }
         let int8_mma = maj >= 8;
         let pascal = maj < 7;
+        let pascal_hd256_tile = if pascal { pascal_hd256_tile() } else { PascalHd256Tile::T64x8 };
         let max_optin = ctx.attribute(cudarc::driver::sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)
             .unwrap_or(48 << 10).max(48 << 10) as u32;
         let arch: &'static str = Box::leak(format!("sm_{maj}{min}").into_boxed_str());
@@ -966,13 +1011,14 @@ impl Gpu {
         crate::say!("{}", device_log(device, &name, arch, (maj, min), fma_path));
         let stream = ctx.new_stream()?;
         // Volta without STRATA_GEMM_FMA compiles the m8n8k4 path; Pascal and Turing the CUDA-core one (GEMM_TC 0).
-        let src = device_source(kv_k_mode, kv_v_mode, !gemm_fma && ((maj, min) >= (7, 0) && (maj, min) < (7, 5)), mma_fma);
+        let src = device_source_with_tile(kv_k_mode, kv_v_mode, !gemm_fma && ((maj, min) >= (7, 0) && (maj, min) < (7, 5)), mma_fma, pascal_hd256_tile);
         let module = ctx.load_module(ptx(&src, arch, (maj, min))?).context("load cubin")?;
         let i8_gemm = int8_gemm_arch((maj, min));
         let dp4a_gemm = mma_fma && std::env::var_os("STRATA_NO_DP4A").is_none();
         if dp4a_gemm {
             let attn = if pascal { "FP32 CUDA-core" } else { "f16x2" };
-            crate::detail!("cuda device {device}: {} native __dp4a prefill GEMM + {attn} prefill attention enabled", if pascal { "Pascal" } else { "TU11x" });
+            let tile = if pascal { format!(", hd256={}", pascal_hd256_tile.label()) } else { String::new() };
+            crate::detail!("cuda device {device}: {} native __dp4a prefill GEMM + {attn} prefill attention enabled{tile}", if pascal { "Pascal" } else { "TU11x" });
         }
         let turing = !int8_mma && (maj, min) >= (7, 5);
         // The per-block dynamic shared memory ceiling the driver reports: 96 KiB on Volta per the roadmap, but
@@ -990,7 +1036,7 @@ impl Gpu {
             // at 32 queries / 16 keys (FA_BQ_FOR / FA_BK_FOR in kernels.cu).
             let need = match need {
                 Some((fam, _)) if n == "attn_prefill_256" && (turing || (pascal && !llama_numerics())) => {
-                    Some((fam, attn_prefill_geom(256, pascal, turing, llama_numerics()).3))
+                    Some((fam, attn_prefill_geom_with(256, pascal, turing, llama_numerics(), pascal_hd256_tile).3))
                 }
                 x => x,
             };
@@ -1025,7 +1071,7 @@ impl Gpu {
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
         let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)? as usize;
-        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, pascal, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
+        let g = Gpu { ctx, side: stream.fork()?, copy: stream.fork()?, in_copy: Default::default(), copy_ev: Default::default(), stream, nb: AtomicUsize::new(usize::MAX), fns, i8_gemm, dp4a_gemm, q8, prefill_input: Default::default(), moe_gate_q8: Default::default(), gd: Default::default(), sk: Default::default(), xh: Default::default(), xk: Default::default(), skc: Default::default(), sms, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags, int8_mma, turing, pascal, pascal_hd256_tile, max_smem: max_optin, am, tk_part: Default::default(), tk_out: Default::default(), graphs: Default::default(), graphs_full: Default::default(), capturing: Default::default(), ring, marks: Default::default(), done, lag: Default::default(), fr: Default::default(), cs: Default::default(), mla_part: Default::default(), pinned: Default::default(), margin: AtomicUsize::new(0) };
         LIVE_GPUS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(g)
     }
@@ -1733,6 +1779,7 @@ impl Backend for Gpu {
             int8_mma: self.int8_mma,
             turing: self.turing,
             pascal: self.pascal,
+            pascal_hd256_tile: self.pascal_hd256_tile,
             max_smem: self.max_smem,
             am,
             tk_part: Default::default(),
@@ -2609,7 +2656,7 @@ impl Backend for Gpu {
     fn attn_prefill_m(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         if !matches!(hd, 64 | 128 | 256) { bail!("attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
         let llama = llama_numerics();
-        let (bq, _bk, threads, smem) = attn_prefill_geom(hd, self.pascal, self.turing, llama);
+        let (bq, _bk, threads, smem) = attn_prefill_geom_with(hd, self.pascal, self.turing, llama, self.pascal_hd256_tile);
         let name = format!("attn_prefill_{hd}");
         let stat = self.f(&name).shared_size_bytes().unwrap_or(0).max(0) as usize;
         anyhow::ensure!(stat + smem <= self.max_smem as usize,
@@ -3156,14 +3203,25 @@ mod tests {
         for keep_tc in [false, true] {
             assert!(super::turing_fma("Tesla P40", (6, 1), false, keep_tc), "STRATA_GEMM_TC={keep_tc}");
         }
-        assert_eq!(super::attn_prefill_geom(64, true, false, false), (64, 32, 128, 23552));
-        assert_eq!(super::attn_prefill_geom(128, true, false, false), (64, 32, 128, 39936));
-        let (bq, bk, threads, smem) = super::attn_prefill_geom(256, true, false, false);
-        assert_eq!((bq, bk, threads, smem), (32, 16, 64, 35328));
-        assert!(smem + 128 + 2048 <= 48 << 10);
-        assert!(super::attn_prefill_geom(256, true, false, true).3 > 48 << 10);
-        assert_eq!(super::attn_prefill_geom(256, false, true, false), (64, 16, 128, 53760));
-        assert_eq!(super::attn_prefill_geom(256, false, false, false), (64, 32, 128, 72704));
+        assert_eq!(super::pascal_hd256_tile_from(None), super::PascalHd256Tile::T64x8);
+        assert_eq!(super::pascal_hd256_tile_from(Some("64x8")), super::PascalHd256Tile::T64x8);
+        assert_eq!(super::pascal_hd256_tile_from(Some(" 32x16 ")), super::PascalHd256Tile::T32x16);
+        assert_eq!(super::attn_prefill_geom_with(64, true, false, false, super::PascalHd256Tile::T64x8), (64, 32, 128, 23552));
+        assert_eq!(super::attn_prefill_geom_with(128, true, false, false, super::PascalHd256Tile::T64x8), (64, 32, 128, 39936));
+        let (bq64, bk64, t64, smem64) = super::attn_prefill_geom_with(256, true, false, false, super::PascalHd256Tile::T64x8);
+        assert_eq!((bq64, bk64, t64, smem64), (64, 8, 128, 42240));
+        assert!(smem64 + 128 + 4096 <= 48 << 10);
+        let (bq32, bk32, t32, smem32) = super::attn_prefill_geom_with(256, true, false, false, super::PascalHd256Tile::T32x16);
+        assert_eq!((bq32, bk32, t32, smem32), (32, 16, 64, 35328));
+        assert!(smem32 + 128 + 2048 <= 48 << 10);
+        assert!(super::attn_prefill_geom_with(256, true, false, true, super::PascalHd256Tile::T64x8).3 > 48 << 10);
+        assert_eq!(super::attn_prefill_geom_with(256, false, true, false, super::PascalHd256Tile::T64x8), (64, 16, 128, 53760));
+        assert_eq!(super::attn_prefill_geom_with(256, false, false, false, super::PascalHd256Tile::T64x8), (64, 32, 128, 72704));
+        let s64 = super::source_with_tile(0, 0, false, super::Tune::def(), super::PascalHd256Tile::T64x8);
+        let s32 = super::source_with_tile(0, 0, false, super::Tune::def(), super::PascalHd256Tile::T32x16);
+        assert!(s64.contains("#define PASCAL_HD256_BQ 64") && s64.contains("#define PASCAL_HD256_BK 8"));
+        assert!(s32.contains("#define PASCAL_HD256_BQ 32") && s32.contains("#define PASCAL_HD256_BK 16"));
+        assert_ne!(s64, s32);
     }
 
     /// CPU-only: the 12 (source, arch) pairs compiled by the two full-source tests must map to distinct cubin

@@ -1,5 +1,6 @@
 // Decode-path kernels. Dequant ports of src/quant/mod.rs (from llama.cpp ggml-quants.c, MIT License, ggml authors).
 // Tables (iq2xs_grid, iq3xxs_grid, ksigns_iq2xs, kvalues_iq4nl, tq_lut) are prepended by src/cuda/mod.rs.
+// Change history: 20261215-1115 Pascal sm_61 (Tesla P40): STRATA_PASCAL_HD256_TILE selects 64x8 (default) or 32x16 head_dim 256 prefill tile via PASCAL_HD256_BQ / PASCAL_HD256_BK.
 // Change history: 20261209-0910 Pascal sm_61 (Tesla P40): gemv_iq4_xs_b under __launch_bounds__(512, 3) (mod.rs: gemv_iq4).
 // Change history: 20261208-2117 Pascal sm_61 (Tesla P40): QS<11> (Q3_K) gets branchless Pascal reads and dense gemv_q3_k_p5 under __launch_bounds__(256, 5) (mod.rs: gemv_p5).
 // Change history: 20261207-0137 Pascal sm_61 (Tesla P40): moe_gemv_s_iq2_xs and moe_gemv_s_iq3_xxs, the MoE expert GEMV of IQ2_XS and IQ3_XXS with rows staged in shared memory.
@@ -8183,9 +8184,15 @@ extern "C" __global__ void blas_scatter_d(const u16* c, float* y, int y_stride, 
 // on top of the qs/ks/vs/ps sizes, so it takes the same 16-key tile. Pascal's 48 KB shared memory fits HD = 256 at
 // 32 queries (two warps, 64 threads) and 16 keys (35,328 B dynamic, 128 B static; +2,048 B for TurboQuant V_MODE >= 4).
 // --llama-numerics (LLAMA_Q8) uses attn_prefill_llama (128 threads, >48 KB at HD = 256) and keeps the 64/128 geometry.
+#ifndef PASCAL_HD256_BQ
+#define PASCAL_HD256_BQ 64
+#endif
+#ifndef PASCAL_HD256_BK
+#define PASCAL_HD256_BK 8
+#endif
 #if STRATA_PASCAL && !STRATA_HIP && !LLAMA_Q8
-#define FA_BQ_FOR(HD) ((HD) == 256 ? 32 : FA_BQ)
-#define FA_BK_FOR(HD) ((HD) == 256 ? 16 : FA_BK_DEFAULT)
+#define FA_BQ_FOR(HD) ((HD) == 256 ? PASCAL_HD256_BQ : FA_BQ)
+#define FA_BK_FOR(HD) ((HD) == 256 ? PASCAL_HD256_BK : FA_BK_DEFAULT)
 #elif (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800) || STRATA_HIP
 #define FA_BQ_FOR(HD) FA_BQ
 #define FA_BK_FOR(HD) ((HD) == 256 ? 16 : FA_BK_DEFAULT)
