@@ -49,10 +49,12 @@ The tested Ampere, Ada and Hopper cards have cooperative matrices (f16 and int8)
 | L40S 48 GB | Vulkan | 8571 | 185 | 317 with MTP 2 | 197 |
 | H100 NVL 94 GB | CUDA | 9131 | 246 | 498 with MTP 2 (H100 80 GB) | 265 |
 | H100 NVL 94 GB | Vulkan | 6428 | 192 | 363 with MTP 2 (H100 80 GB) | 216 |
+| Tesla P40 24 GB | CUDA | 1385 | 65.5 | 93.5 with MTP 1 (108.5 with MTP 2) | 65.5 |
 
 - RTX 3060: MTP on, all but ~1% of expert reads hit the GPU cache.
 - V100 CUDA: the bring-up run.
 - A100 CUDA: MTP off, whole model in VRAM.
+- Tesla P40 CUDA: v1.8.3, all 10,240 experts resident, decode after pp 4096.
 
 ### GTX 1660 SUPER 6 GB
 
@@ -80,42 +82,55 @@ Decode: 17.9 / 17.4 / 16.3 tok/s.
 
 ### Tesla P40 24 GB
 
-CUDA, driver 550.120, NVRTC 12.4 (CUDA 13 dropped Pascal), Xeon E5-2690 v2, CUDA graphs on, measured on v1.5.1 with the
-Pascal changes of this fork. 3-pass means; prefill at pp 512 / 4096 / 16384, decode after each.
+CUDA, driver 550.120, NVRTC 12.4 (CUDA 13 dropped Pascal), Xeon E5-2690 v2, CUDA graphs on, measured on v1.8.3 with the
+Pascal changes (`colC-v1.8.3-p40`). 2-pass means for `Qwen3.6-35B-A3B` `--mtp 0`, `Qwen3-4B Q4_K_M`, and `Qwen3.5-4B`;
+single pass for `Q3_K_M`, `IQ4_XS`, and `--mtp 1/2`; steady-state pass 2 for 104 GB `Swift-1.5-Qwen3.8-Flash-Next-Q4_K_XL`
+(`pp 512 / 4096`); other rows report `pp 512 / 4096 / 16384`, decode after each (`tg 128`).
 
 | Model | Prefill (tok/s) | Decode (tok/s) |
 | --- | --- | --- |
-| `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf` (all 10,240 experts resident) | 1042.0 / 1329.0 / 915.0 | 66.0 / 62.6 / 58.4 |
-| `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` | 1370.5 / 1068.2 / 531.8 | 68.3 / 56.5 / 39.9 |
-| `Qwen3.5-4B-Q4_K_M.gguf` (head_dim 256) | 1366.2 / 1290.8 / 961.1 | 64.4 / 61.9 / 57.0 |
+| `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf` (all 10,240 experts resident, `--mtp 0`) | 1067.6 / 1385.3 / 939.9 | 69.2 / 65.5 / 61.0 |
+| `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf` (`--mtp 1`) | 1055.0 / 1350.4 / 922.6 | 97.9 / 93.5 / 85.3 |
+| `Qwen3.6-35B-A3B-UD-Q2_K_XL.gguf` (`--mtp 2`) | 1055.6 / 1353.7 / 924.2 | 113.0 / 108.5 / 98.3 |
+| `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` | 1400.2 / 1123.2 / 549.9 | 75.2 / 61.4 / 42.7 |
+| `Qwen3-4B-Instruct-2507-Q3_K_M.gguf` | 1314.0 / 1053.6 / 528.2 | 67.8 / 56.5 / 40.2 |
+| `Qwen3-4B-Instruct-2507-IQ4_XS.gguf` | 1514.3 / 1164.8 / 558.5 | 81.7 / 65.6 / 44.7 |
+| `Qwen3.5-4B-Q4_K_M.gguf` (head_dim 256) | 1422.4 / 1355.4 / 983.9 | 71.9 / 68.8 / 62.8 |
+| `Swift-1.5-Qwen3.8-Flash-Next-Q4_K_XL` (104 GB, 5,760/24,576 experts resident, ~86% cache hit, 28.5-32.2 GB/s PCIe) | 60.4 / 265.3 | 21.4 / 19.0 |
 
-- Perplexity on the README excerpt (2 chunks of 512 tokens): Qwen3-4B 9.7581 against 9.6786 on the CPU reference
-  (9.7319 with the one-head decode kernel that ran below 2048 positions before) and 9.7285 on the RTX 2060 SUPER's
-  tensor cores; Qwen3.5-4B 8.5125 against 8.4752 on the CPU reference and 8.5106 on the RTX 2060 SUPER. 32 greedy tokens
-  of both dense models match the CPU token for token.
-- 48 KB of shared memory a block: the head_dim 256 prefill tile runs at 16 keys without row padding (8 with the rotated V
-  cache of `--kv turbo*`, which adds a 4 KB tile), and the head_dim 256 decode loads K/V through registers. First kernel
-  compile 3m36s on this CPU.
+- Perplexity on the README excerpt: Qwen3-4B 9.7581 (9.7125 on the v1.8.3 baseline without GQA4 short-context
+  dispatch); Qwen3.5-4B 8.5125 (8.4868 on the v1.8.3 baseline). 32 greedy tokens of both dense models match the CPU
+  reference.
+- 48 KB of shared memory a block: the head_dim 256 prefill tile runs at 16 keys without row padding (the v1.8.3 QSA
+  tile-skip static `su[32]` block is guarded with `!STRATA_PASCAL` so it stays within 48 KB), and at 8 keys with the
+  rotated V cache of `--kv turbo*`, which adds a 4 KB tile (`tro`); the head_dim 256 decode loads K/V through registers.
+  `--kv turbo3` is verified on `Qwen3.5-4B` (`1398.8 / 1261.1` prefill, `67.7 / 61.1` decode; `cargo test --test kv_turbo`
+  4/4 passed). On `Swift-1.5-Qwen3.8-Flash-Next`, `STRATA_CUDA_QSA_GATHER=1` helps the unoptimized baseline (`242.0` vs
+  `185.8` tok/s at pp 4096) but is slower than Pascal FP32 `P * V` (`240.2` vs `265.3` tok/s at pp 4096). Test suite on
+  v1.8.3: `lib cuda::` 41 passed / 0 failed (1 ignored), `test kernels` 53 passed / 0 failed (4 ignored), `test kv_turbo`
+  4 passed / 0 failed.
 - What the Pascal changes do (`STRATA_PASCAL`, this card only):
   - Decode GEMV. The kernels read the pre-quantized int8 x from global memory, and the Q4_K, Q5_K and Q6_K reads of a lane
-    asked for a cache line that was still filling several times. They now copy x to shared memory first (`stage_xq`) and
-    request each weight byte once (`QS<T>::get_fast`), bit-identical to the other kernels: 2.3x on Q4_K (19456 x 2560:
-    301 to 131 us), 2.0x on Q5_K, 2.2x on Q6_K. Decode was 34 to 38 tok/s, about 0.7 ms a layer whatever the model (the
-    GEMV kernels reached ~108 GB/s of the card's 317 GB/s), and is now 58 to 66 tok/s.
+    asked for a cache line that was still filling several times. They now copy x to shared memory first (`stage_xq` /
+    `stage_xq_n`) and request each weight byte once (`QS<T>::get_fast`), preserving v1.8.3's explicit `auto run(xs, xd)`
+    shared-pointer split and `hc_silu` (`hsc`) fusion: decode rose from 34 to 39 tok/s on the baseline to 69 to 75 tok/s
+    on Q4_K / MoE (and up to 81.7 tok/s on IQ4_XS).
   - Prefill attention. P * V ran on f16x2 instructions, which issue one warp instruction per 128 cycles on this card, 1/64
     of an FFMA. It now rounds the softmax weights to f16, as the tensor cores do, and accumulates in FP32 (`o8` in
-    `attn_prefill_t`): pp 4096 prefill went from 237 to 815 tok/s on Qwen3-4B and from 669 to 1204 tok/s on Qwen3.5-4B.
-    The P * V loop then went from 53 KB of straight-line code (more than the instruction cache holds) to one loop body a
-    tile, the same bits: pp 16384 prefill went from 333 to 526 tok/s on Qwen3-4B, from 776.5 to 960.5 on Qwen3.5-4B and
-    from 710 to 915 on Qwen3.6-35B-A3B.
-  - `rms_norm` takes 128 (256) threads for rows of at most 128 (256) values instead of 512, the same bits: 23 to 9 ms in
-    a pp 512 prefill of Qwen3-4B and 189 to 67 ms at pp 4096.
-  - Below 2048 positions, the decode attention of head_dim 128 with 4 query heads a KV head (Qwen3-4B, Llama 3 8B) runs
-    the GQA4 kernel with 64 positions a working split instead of the one-head kernel with 16 splits: 41.9 against 23.4 us
-    a layer at 512 positions, decode at pp 512 65.5 -> 68.3 tok/s. The two kernels round in another order: 256 greedy
-    tokens after prompts of 1703 and 648 tokens match CPU references for 525 of 525 and 239 of 305 characters (54 and
-    34 before), and the perplexity above moved from 9.7319 to 9.7581, within the spread the split count alone gives chunk
-    by chunk.
+    `attn_prefill_t`), raising v1.8.3 pp 4096 prefill from 240.1 to 844.8 tok/s on Qwen3-4B and from 680.7 to 1249.3
+    tok/s on Qwen3.5-4B. The P * V loop then went from unrolled straight-line code to one loop body a tile, reaching
+    1123.2 / 549.9 tok/s (pp 4096 / 16384) on Qwen3-4B, 1355.4 / 983.9 on Qwen3.5-4B and 1385.3 / 939.9 on Qwen3.6-35B-A3B.
+  - `rms_norm` takes 128 (256) threads for rows of at most 128 (256) values instead of 512, raising Qwen3-4B prefill
+    from 1363.5 / 1098.8 / 543.0 to 1412.9 / 1137.7 / 552.2 tok/s.
+  - Below 2048 positions, the decode attention of head_dim 128 with 4 query heads a KV head runs the GQA4 kernel with 64
+    positions a working split instead of the one-head kernel with 16 splits: on v1.8.3, Qwen3-4B decode at pp 512
+    rose +4.6% (`~72.0` -> `75.3` tok/s), shifting perplexity from 9.7125 to 9.7581.
+  - MoE staged GEMV (`pascal-moe-staged-gemv`): `IQ2_XS` / `IQ3_XXS` expert GEMV stages tiles through shared memory,
+    adding +2.0% to +3.5% decode on `Qwen3.6-35B-A3B` (`--mtp 0/1/2`).
+  - Q3_K branchless reads (`gemv_q3_k_p5`, `__launch_bounds__(256, 5)`): adds +5.5% to +9.9% decode on
+    `Qwen3-4B-Instruct-2507-Q3_K_M` (`67.8 / 56.5 / 40.2` tok/s).
+  - IQ4_XS dense decode GEMV (`gemv_iq4_xs_b`, 384 threads, 40 regs, 4 blocks/SM, bit-identical): adds +2.7% to +5.6%
+    decode on `Qwen3-4B-Instruct-2507-IQ4_XS` (`81.7 / 65.6 / 44.7` tok/s).
 
 ## Compiles, not run
 
