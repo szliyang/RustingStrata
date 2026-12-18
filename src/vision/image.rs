@@ -2,10 +2,23 @@
 
 use anyhow::{Context, bail};
 use base64::Engine as _;
-use image::{DynamicImage, RgbImage};
+use image::{DynamicImage, ImageDecoder, RgbImage};
+use image::metadata::Orientation;
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+
+static EXIF_ORIENTATION: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable applying EXIF orientation during image decoding (off by default).
+pub fn set_exif_orientation(enabled: bool) {
+    EXIF_ORIENTATION.store(enabled, Ordering::Relaxed);
+}
+
+fn exif_orientation_enabled() -> bool {
+    EXIF_ORIENTATION.load(Ordering::Relaxed) || std::env::var("STRATA_IMAGE_EXIF").as_deref() == Ok("1")
+}
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
@@ -36,16 +49,31 @@ impl PreprocessedImage {
     }
 }
 
-/// Decode a PNG/JPEG/WebP byte stream to RGB.
+/// Decode a PNG/JPEG/WebP/TIFF byte stream to RGB, applying EXIF orientation.
 pub fn decode_bytes(bytes: &[u8]) -> anyhow::Result<Rgb> {
-    let img = image::load_from_memory(bytes).context("decode image")?;
-    Ok(to_rgb(img))
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().context("guess image format")?;
+    decode_reader(reader)
 }
 
-/// Decode an image file to RGB. EXIF orientation is not applied, matching stb_image in llama.cpp.
+/// Decode an image file to RGB, applying EXIF orientation.
 pub fn decode_path(path: &Path) -> anyhow::Result<Rgb> {
-    let img = image::ImageReader::open(path).with_context(|| format!("open image {}", path.display()))?.decode()
-        .with_context(|| format!("decode image {}", path.display()))?;
+    let reader = image::ImageReader::open(path).with_context(|| format!("open image {}", path.display()))?
+        .with_guessed_format().with_context(|| format!("guess image format {}", path.display()))?;
+    decode_reader(reader)
+}
+
+fn decode_reader<R: std::io::BufRead + std::io::Seek>(reader: image::ImageReader<R>) -> anyhow::Result<Rgb> {
+    let mut decoder = reader.into_decoder().context("decode image")?;
+    let orientation = if exif_orientation_enabled() {
+        decoder.orientation().unwrap_or(Orientation::NoTransforms)
+    } else {
+        Orientation::NoTransforms
+    };
+    let mut img = DynamicImage::from_decoder(decoder).context("decode image")?;
+    if orientation != Orientation::NoTransforms {
+        img.apply_orientation(orientation);
+    }
     Ok(to_rgb(img))
 }
 
@@ -82,9 +110,19 @@ pub fn load_remote_bytes(src: &str, max: u64) -> anyhow::Result<Vec<u8>> {
 
 /// Read an image's `(width, height)` from encoded bytes without decoding its pixels.
 pub fn dimensions_from_bytes(bytes: &[u8]) -> anyhow::Result<(usize, usize)> {
-    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format().context("guess image format")?
-        .into_dimensions().context("read image dimensions")?;
+        .into_decoder().context("read image dimensions")?;
+    let (w, h) = decoder.dimensions();
+    let orientation = if exif_orientation_enabled() {
+        decoder.orientation().unwrap_or(Orientation::NoTransforms)
+    } else {
+        Orientation::NoTransforms
+    };
+    let (w, h) = match orientation {
+        Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH => (h, w),
+        _ => (w, h),
+    };
     Ok((w as usize, h as usize))
 }
 
