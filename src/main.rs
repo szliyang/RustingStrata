@@ -291,6 +291,9 @@ struct Engine {
     /// loads no projector).
     #[arg(long)]
     mmproj: Option<PathBuf>,
+    /// Apply EXIF orientation when decoding images (off by default, matching llama.cpp stb_image; or `STRATA_IMAGE_EXIF=1`).
+    #[arg(long)]
+    image_exif: bool,
     /// `serve`: the projector and n-gram table the page chose for a model, by model file (`Engine::set_aux`).
     #[arg(skip)]
     aux: BTreeMap<PathBuf, (Option<PathBuf>, Option<PathBuf>)>,
@@ -704,6 +707,7 @@ impl Engine {
     /// The projector for `model`: the page's choice for it, else `--mmproj`, else an `mmproj*.gguf` next to it, else
     /// the model itself when it embeds the vision tower; `none` gives none.
     fn mmproj_for(&self, model: &Path) -> Option<PathBuf> {
+        if self.image_exif { rusting_strata::vision::image::set_exif_orientation(true); }
         match self.aux.get(model).and_then(|a| a.0.as_ref()).or(self.mmproj.as_ref()) {
             Some(p) if p.as_os_str() == "none" => None,
             Some(p) => Some(p.clone()),
